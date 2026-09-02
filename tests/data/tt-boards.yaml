@@ -1,0 +1,54 @@
+# Test fixture in the exact shape of the infra-templated tt-boards.yaml.
+tt_boards:
+  - slug: "tt07"
+    kind: "asic"
+    switch: 1
+    port: 7
+    shuttle: "tt07"
+    title: "Tiny Tapeout 7"
+    blurb: "TT07 (sky130) on a demo board"
+    description: ""
+    pcb: "TT demo board (RP2040)"
+    pmods: []
+    links: []
+    enabled: true
+    sort_order: 0
+  - slug: "fpga-1"
+    kind: "fpga"
+    switch: 2
+    port: 33
+    shuttle: ""
+    title: "TT FPGA emulation board 1"
+    blurb: "iCE40UP5K ASIC simulator on a demo board"
+    description: ""
+    pcb: "TT FPGA breakout (iCE40UP5K) on TT demo board"
+    pmods: []
+    links: []
+    enabled: true
+    sort_order: 30
+  - slug: "tt09"
+    kind: "asic"
+    switch: 2
+    port: 9
+    shuttle: "tt09"
+    title: "Tiny Tapeout 9"
+    blurb: ""
+    description: ""
+    pcb: ""
+    pmods: []
+    links: []
+    enabled: false
+    sort_order: 1
+  - slug: "ttgf"
+    kind: "asic"
+    switch: 1
+    port: null
+    shuttle: ""
+    title: "Tiny Tapeout GF"
+    blurb: "GF180MCU Tiny Tapeout chips"
+    description: ""
+    pcb: ""
+    pmods: []
+    links: [{"label": "ttgf0p2 chip page", "url": "https://tinytapeout.com/chips/ttgf0p2/"}]
+    enabled: true
+    sort_order: 2
