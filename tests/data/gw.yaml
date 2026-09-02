@@ -1,0 +1,13 @@
+# Example gw.yaml — also usable for a local dev run from the repo root.
+site: {id: welland, name: "Welland", location: "Welland, South Australia", timezone: "Australia/Adelaide"}
+public_base: https://gw.welland.fpgas.online
+pi_network: "10.21"
+boards_file: tests/data/tt-boards.yaml
+legacy_boards:
+  - {port: 3, model: "Arty A7-35T", loc: "shelf 2"}
+daemon_port: 8765
+redis_url: redis://127.0.0.1:6379/0
+poe:
+  switches:
+    - {index: 1, model: gsm7252ps, mgmt_host: "10.1.5.23", poe_oid: "1.3.6.1.2.1.105.1.1.1.3.1"}
+    - {index: 2, model: s3300, mgmt_host: "10.1.5.11", poe_oid: "1.3.6.1.2.1.105.1.1.1.3.1"}

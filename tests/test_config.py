@@ -1,6 +1,10 @@
+from pathlib import Path
+
 import pytest
 
 from fpgas_online_gw.config import ConfigError, load_config, load_secrets
+
+DATA_DIR = Path(__file__).parent / "data"
 
 FULL = """
 site: {id: welland, name: "Welland", location: "Welland, South Australia", timezone: "Australia/Adelaide"}
@@ -94,6 +98,16 @@ def test_missing_file():
 def test_non_mapping_top_level(tmp_path):
     with pytest.raises(ConfigError, match="mapping"):
         load_config(write(tmp_path, "- just\n- a list\n"))
+
+
+def test_example_files_load():
+    """The README's example config files must stay valid."""
+    cfg = load_config(str(DATA_DIR / "gw.yaml"))
+    assert cfg.site.id == "welland"
+    assert [sw.index for sw in cfg.poe_switches] == [1, 2]
+    secrets = load_secrets(str(DATA_DIR / "gw-secrets.yaml"))
+    assert secrets.tokens == {"web": "dev-only-token"}
+    assert secrets.poe_communities == {1: "dev-community-1", 2: "dev-community-2"}
 
 
 def test_load_secrets(tmp_path):
