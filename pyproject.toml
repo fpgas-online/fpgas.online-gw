@@ -18,6 +18,11 @@ dependencies = [
     "pysnmp>=7.1,<8",
 ]
 
+[project.scripts]
+fpgas-gw = "fpgas_online_gw.cli:main"
+fpgas-gw-dhcp-script = "fpgas_online_gw.dhcp_script:main"
+fpgas-gw-netconsole = "fpgas_online_gw.netconsole:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8",
