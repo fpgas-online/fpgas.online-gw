@@ -1,4 +1,5 @@
-"""gw.yaml, the gateway's configuration file. Every key but `lease_release` is needed, and no other is accepted.
+"""gw.yaml, the gateway's configuration file. Every key but `lease_release` and `uploads` is needed, and no other is
+accepted.
 
 The switches are not in it: the poe package reads them from the file FPGAS_SWITCHES_CONFIG names (see ports.py).
 A value of `tokens` is never repeated in a message: someone may have put a token there by mistake."""
@@ -11,12 +12,15 @@ from pathlib import Path
 
 import yaml
 
+from fpgas_online_gw import upload
 from fpgas_online_gw.console import directory_fault
 from fpgas_online_gw.errors import ConfigError
 
 KEYS = {"port", "board_network", "netconsole_dir", "state_dir", "never_switch", "tokens"}
-MAY_BE_MISSING = {"lease_release"}
-RIGHTS = (["read"], ["read", "power"])
+MAY_BE_MISSING = {"lease_release", "uploads"}
+UPLOADS_KEYS = {"key", "known_hosts", "max_bytes"}
+MOST_MAX_BYTES = 2**30
+RIGHTS = (["read"], ["read", "power"], ["read", "upload"], ["read", "power", "upload"])
 TOKEN_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _OF_NOTHING = hashlib.sha256(b"").hexdigest()
@@ -31,8 +35,10 @@ class Config:
     state_dir: Path  # where the service notes the ports it must switch on after a restart
     never_switch: frozenset[tuple[int, int]]  # (switch, port): the service refuses to switch these
     lease_release: bool  # whether a port's DHCP leases are released when it was switched off
-    tokens: dict[str, bytes]  # {name: SHA-256}
-    power_tokens: frozenset[str]  # the names of those that may switch ports; every token may read
+    uploads: upload.Settings | None  # None: the gateway takes no files for boards
+    tokens: dict[str, bytes]  # {name: SHA-256}; every token may read
+    power_tokens: frozenset[str]  # the names of those that may switch ports
+    upload_tokens: frozenset[str]  # the names of those that may send files to boards
 
 
 class _Loader(yaml.SafeLoader):
@@ -118,11 +124,30 @@ def _lease_release(value):
     return value
 
 
+def _uploads(data):
+    if "uploads" not in data:
+        return None
+    value = data["uploads"]
+    if not isinstance(value, dict) or set(value) != UPLOADS_KEYS:
+        raise ConfigError("'uploads' must have the keys key, known_hosts and max_bytes, and no other. Leave 'uploads' "
+                          "out for a gateway that takes no files")
+    for key in ("key", "known_hosts"):
+        if not _is_absolute(value[key]):
+            raise ConfigError(f"'uploads': '{key}' must be an absolute path")
+    if type(value["max_bytes"]) is not int or not 1 <= value["max_bytes"] <= MOST_MAX_BYTES:
+        raise ConfigError(f"'uploads': 'max_bytes' must be a whole number from 1 to {MOST_MAX_BYTES}")
+    try:
+        return upload.Settings(upload.read_key(value["key"]), upload.read_known_hosts(value["known_hosts"]),
+                               value["max_bytes"])
+    except ConfigError as exc:
+        raise ConfigError(f"'uploads': {exc}") from None
+
+
 def _tokens(value):
-    """(Config.tokens, Config.power_tokens)"""
+    """(Config.tokens, Config.power_tokens, Config.upload_tokens)"""
     if not isinstance(value, list) or not value:
         raise ConfigError("'tokens' must be a list of at least one {name, sha256, rights}")
-    tokens, power = {}, set()
+    tokens, having = {}, {"power": set(), "upload": set()}
     for number, entry in enumerate(value, 1):
         if not isinstance(entry, dict) or set(entry) != {"name", "sha256", "rights"}:
             raise ConfigError(f"'tokens' entry {number} must have the keys name, sha256 and rights, and no other")
@@ -137,11 +162,12 @@ def _tokens(value):
         if name in tokens or bytes.fromhex(digest) in tokens.values():
             raise ConfigError(f"'tokens' entry {number} has the name or the sha256 of an earlier one")
         if entry["rights"] not in RIGHTS:
-            raise ConfigError(f"'tokens' entry {number}: rights must be [read] or [read, power]")
+            raise ConfigError(f"'tokens' entry {number}: rights must be [read], [read, power], [read, upload] "
+                              "or [read, power, upload]")
         tokens[name] = bytes.fromhex(digest)
-        if "power" in entry["rights"]:
-            power.add(name)
-    return tokens, frozenset(power)
+        for right in entry["rights"][1:]:
+            having[right].add(name)
+    return tokens, frozenset(having["power"]), frozenset(having["upload"])
 
 
 def load_config(path):
@@ -154,11 +180,11 @@ def load_config(path):
             raise ConfigError(f"unknown key: {', '.join(unknown)}")
         if missing := sorted(KEYS - data.keys()):
             raise ConfigError(f"missing key: {', '.join(missing)}")
-        tokens, power_tokens = _tokens(data["tokens"])
+        tokens, power_tokens, upload_tokens = _tokens(data["tokens"])
         return Config(port=_port(data["port"]), board_network=_board_network(data["board_network"]),
                       netconsole_dir=_netconsole_dir(data["netconsole_dir"]), state_dir=_state_dir(data["state_dir"]),
                       never_switch=_never_switch(data["never_switch"]),
                       lease_release=_lease_release(data.get("lease_release", False)),
-                      tokens=tokens, power_tokens=power_tokens)
+                      uploads=_uploads(data), tokens=tokens, power_tokens=power_tokens, upload_tokens=upload_tokens)
     except ConfigError as exc:
         raise ConfigError(f"{path}: {exc}") from None

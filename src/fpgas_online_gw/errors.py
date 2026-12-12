@@ -31,3 +31,13 @@ class NotConfirmedError(GatewayError):
 
 class UnderWayError(GatewayError):
     """What was asked goes on, but nobody waits for it any longer."""
+
+
+class UploadError(GatewayError):
+    """A file did not get to its board. `status` is the HTTP status; `fault` says in one word what went wrong, for a
+    caller that has its own words for it."""
+
+    def __init__(self, status, fault, message):
+        super().__init__(message)
+        self.status = status
+        self.fault = fault
