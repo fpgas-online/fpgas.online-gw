@@ -26,6 +26,8 @@ def test_a_whole_file(gateway):
     assert config.state_dir == gateway.state
     assert config.never_switch == frozenset()
     assert config.lease_release is False
+    assert config.uploads is None
+    assert config.upload_tokens == frozenset()
 
 
 def test_a_token_that_only_reads(gateway):
@@ -33,6 +35,14 @@ def test_a_token_that_only_reads(gateway):
     config = load_config(gateway.gw_yaml)
     assert list(config.tokens) == ["web"]
     assert config.power_tokens == frozenset()
+
+
+def test_a_token_that_sends_files(gateway):
+    for rights in (["read", "upload"], ["read", "power", "upload"]):
+        gateway.write(tokens=[{"name": "web", "sha256": SHA256, "rights": rights}])
+        config = load_config(gateway.gw_yaml)
+        assert config.upload_tokens == {"web"}
+        assert config.power_tokens == ({"web"} if "power" in rights else set())
 
 
 def test_ports_never_to_switch(gateway):
@@ -48,7 +58,7 @@ def test_a_bad_never_switch(gateway, value):
     assert "'never_switch'" in refused(gateway)
 
 
-def test_the_lease_release_is_the_one_key_that_may_be_missing(gateway):
+def test_the_lease_release_may_be_missing(gateway):
     for value in (True, False):
         gateway.write(lease_release=value)
         assert load_config(gateway.gw_yaml).lease_release is value
@@ -174,6 +184,7 @@ def entry(**changes):
     [entry(), entry(sha256="0" * 64)],
     [entry(), entry(name="other")],
     [entry(rights=None)], [entry(rights=[])], [entry(rights="read")], [entry(rights=["power"])],
+    [entry(rights=["upload"])], [entry(rights=["read", "upload", "power"])],
     [entry(rights=["read", "write"])], [entry(rights=["read", "read"])], [entry(rights=[["read"]])],
 ])
 def test_bad_tokens(gateway, tokens):

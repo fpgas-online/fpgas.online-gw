@@ -18,6 +18,7 @@ dependencies = [
     # an installer could not tell an old one from a new one. Move it on purpose, in a pull request of its own.
     "fpgas-online-poe @ git+https://github.com/fpgas-online/fpgas.online-poe.git@5d416ceb1714e4b943d166a981a66f1ee914e6d7",
     "python-netgear-switch-library>=0.1.post29",
+    "paramiko>=5.1",
 ]
 
 [project.scripts]

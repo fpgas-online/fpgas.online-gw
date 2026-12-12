@@ -8,6 +8,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import paramiko
 import pytest
 import yaml
 
@@ -92,6 +93,11 @@ def test_a_lease_release_without_its_script_stops(gateway, started, capsys, monk
     assert cli.main(["serve", "--config", str(gateway.gw_yaml)]) == 0
 
 
+def test_an_upload_key_that_is_missing_stops(gateway, started, capsys, tmp_path):
+    gateway.write(uploads={"key": str(tmp_path / "none"), "known_hosts": str(tmp_path / "none"), "max_bytes": 1})
+    assert "'uploads': " in stopped_with(capsys, gateway, started)
+
+
 def test_a_broken_state_file_stops(gateway, started, capsys):
     (gateway.state / cli.state.NAME).write_text("{")
     assert "see that every board has its power" in stopped_with(capsys, gateway, started)
@@ -114,7 +120,10 @@ def test_a_poe_package_that_does_not_fit_stops(gateway, started, capsys, monkeyp
     assert "a_new_field" in stopped_with(capsys, gateway, started)
 
 
-@pytest.mark.parametrize("option, rights", [([], ["read"]), (["--power"], ["read", "power"])])
+@pytest.mark.parametrize("option, rights", [
+    ([], ["read"]), (["--power"], ["read", "power"]), (["--upload"], ["read", "upload"]),
+    (["--upload", "--power"], ["read", "power", "upload"]),
+])
 def test_a_token_and_its_line_for_the_file(gateway, capsys, option, rights):
     assert cli.main(["token", "web-2", *option]) == 0
     printed = capsys.readouterr().out
@@ -173,8 +182,14 @@ def test_the_readmes_configuration_file_is_one_the_service_takes(tmp_path):
     for directory in ("/var/log/netconsole", "/var/lib/fpgas-gw"):
         assert directory in example
         example = example.replace(directory, str(tmp_path))
-    path.write_text(example)
+    key = paramiko.ECDSAKey.generate()
+    key.write_private_key_file(str(tmp_path / "board-key"))
+    (tmp_path / "boards-known-hosts").write_text(f"10.21.*.* {key.get_name()} {key.get_base64()}\n")
+    assert example.count("/etc/fpgas-online/board") == 2
+    path.write_text(example.replace("/etc/fpgas-online/board", f"{tmp_path}/board"))
     config = load_config(path)
+    assert config.upload_tokens < set(config.tokens)
+    assert config.uploads.max_bytes == 64 * 2**20
     assert config.power_tokens < set(config.tokens)  # one of each kind
     assert config.lease_release
 
@@ -182,4 +197,5 @@ def test_the_readmes_configuration_file_is_one_the_service_takes(tmp_path):
 def test_the_readme_names_every_endpoint(gateway):
     for route in create_app(load_config(gateway.gw_yaml)).routes:
         method, = route.methods - {"HEAD"}
-        assert f"### `{method} {route.path}".replace("{", "<").replace("}", ">") in README
+        path = route.path.replace(":rest", "").replace("{", "<").replace("}", ">")
+        assert f"### `{method} {path}" in README

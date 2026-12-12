@@ -43,6 +43,7 @@ KEEP_READING = 15
 WAIT = 20
 
 MOST_SWITCHES = 19
+MOST_PORTS = 99  # on one switch
 
 # IF-MIB ifOperStatus. Every other code (testing, dormant, not present, ...) is a fault, as on the site's dashboard.
 _LINKS = {1: "up", 2: "down"}
@@ -68,9 +69,9 @@ def _whole(value, most):
 
 def _check_spec(spec):
     # beyond these a port's VLAN (2000 + 100 x switch + port) would be another switch's, or none
-    if not _whole(spec.index, MOST_SWITCHES) or not _whole(spec.access_ports, 99):
+    if not _whole(spec.index, MOST_SWITCHES) or not _whole(spec.access_ports, MOST_PORTS):
         raise ConfigError(f"every index must be a whole number from 1 to {MOST_SWITCHES}, and every access_ports one "
-                          "from 1 to 99")
+                          f"from 1 to {MOST_PORTS}")
     # is_access_port compares these with the port: one of another type would never be equal, so never be refused
     if not all(_whole(port, 999) for port in
                (spec.gateway_trunk_port, spec.house_uplink_port, *spec.downstream_trunk_ports)):

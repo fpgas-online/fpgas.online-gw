@@ -48,13 +48,13 @@ def serve(path):
     return 0
 
 
-def token(name, power):
+def token(name, power, upload):
     if not TOKEN_NAME.fullmatch(name):
         print("fpgas-gw: the name must be small letters, digits and '-'", file=sys.stderr)
         return 1
     new, digest = auth.new_token()
     print(f"The token, for the web server. It is shown only now:\n\n  {new}\n")
-    rights = "read, power" if power else "read"
+    rights = "read" + (", power" if power else "") + (", upload" if upload else "")
     print("The line for 'tokens' in the gateway's file:\n")
     print(f"""  - {{name: "{name}", sha256: "{digest}", rights: [{rights}]}}\n""")
     print("Restart the service after changing the file.")
@@ -69,8 +69,9 @@ def main(argv=None):
     make = commands.add_parser("token", help="make a token for one web server, and print it once")
     make.add_argument("name", help="the web server's name: small letters, digits and '-'")
     make.add_argument("--power", action="store_true", help="the token may also switch the power of ports")
+    make.add_argument("--upload", action="store_true", help="the token may also send files to boards")
     args = parser.parse_args(argv)
-    return serve(args.config) if args.command == "serve" else token(args.name, args.power)
+    return serve(args.config) if args.command == "serve" else token(args.name, args.power, args.upload)
 
 
 if __name__ == "__main__":

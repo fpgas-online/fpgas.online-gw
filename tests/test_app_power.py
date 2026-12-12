@@ -82,7 +82,7 @@ def test_a_read_token_may_not(app, switches, lines):  # noqa: F811
     for path, body in [(PATH, '{"action": "on"}'), (PATH, "nonsense"), ("/api/ports/1/5/power", '{"action": "on"}')]:
         answer = client.post(path, content=body)
         assert answer.status_code == 403
-        assert "may only read" in answer.json()["error"]
+        assert "may not switch a port" in answer.json()["error"]
     assert switches.writes == []
     assert lines()[1] == f"POST {PATH} 403 token=status-page action=- result=refused"
 
@@ -96,9 +96,10 @@ def test_no_token_may_not(app, switches):  # noqa: F811
 def test_every_route_that_changes_something_needs_the_right(app):
     client = TestClient(app, headers={"Authorization": f"Bearer {READER}"})
     changing = [route for route in app.routes if route.methods - {"GET", "HEAD"}]
-    assert [(route.path, route.methods) for route in changing] == [("/api/ports/{switch}/{port}/power", {"POST"})]
-    for route in changing:
-        assert client.post(route.path.format(switch=1, port=4), json={"action": "on"}).status_code == 403
+    assert [(route.path, route.methods) for route in changing] == [
+        ("/api/ports/{switch}/{port}/power", {"POST"}), ("/api/ports/{switch}/{port}/uploads/{name:rest}", {"POST"})]
+    for path in ("power", "uploads/x"):
+        assert client.post(f"/api/ports/1/4/{path}", json={"action": "on"}).status_code == 403
 
 
 @pytest.mark.parametrize("body", [
