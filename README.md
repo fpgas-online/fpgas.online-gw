@@ -169,6 +169,9 @@ number never changes, so an installer cannot tell an old one from a new one, and
 is moved on purpose, in a pull request, never by itself. At the start the service checks that the installed package has
 what it uses, and stops if not.
 
+**Install the service into a Python environment of its own.** fpgas.online-site asks for the same package without a
+commit, and pip refuses the two together (`ResolutionImpossible`).
+
 ## Development
 
 ```bash
