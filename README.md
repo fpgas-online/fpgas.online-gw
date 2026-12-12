@@ -119,7 +119,7 @@ The body holds this one key and nothing else. The answer comes when the switch h
 
 - **A switch that does not confirm is never a success.** The answer is 200 only when the switch was asked after the
   write and said what was wanted.
-- **A cycle does not leave a port off because one answer was lost.** It tries `on` three times, also when `off` was not
+- **One lost answer does not leave a port off after a cycle.** It tries `on` three times, also when `off` was not
   confirmed. If all three fail, the 502 says at once that the port may be off, and the service goes on trying by itself,
   as below.
 - **A caller that hangs up stops nothing.** The 502 for a switch that answers nothing takes up to 112 seconds, so give
@@ -136,8 +136,8 @@ fpgas.online-infra's. Without the key, or with `false`, nothing is called.
 
 Before a port is sent a `cycle` or an `on`, it is noted in `switch-on.json` in `state_dir`. It is struck off when the
 switch has confirmed `on`, or a later `off`. As long as a port is noted and no request is at it, the service tries to
-switch it on every 10 seconds. A request goes before: it is never refused because of such a try, and after a confirmed
-`off` the port is not switched on again. An `off` that the switch did not confirm changes nothing: the service still
+switch it on every 10 seconds. A request goes before: it is never refused because of such a try, and a confirmed `off`
+ends them. An `off` that the switch did not confirm changes nothing: the service still
 tries to switch a noted port on, and the 502 says so.
 
 The log has the first such try that fails, then at most one line in ten minutes for each port, and one when it is on.
@@ -148,6 +148,12 @@ The log has the first such try that fails, then at most one line in ten minutes 
 | it is stopped while it tries to switch a port on again | it stops trying; the port stays noted, and the next start goes on |
 | it is killed, or the machine fails | the next start goes on with the ports that are noted, at once and in the background |
 | an `off` is killed | it is not repeated: the port is on or off |
+
+**When the file cannot be written**, for example because the disk is full, a `cycle` is refused with a 500 and nothing is
+sent. An `on` is sent all the same: to refuse it would leave the port off. The running service goes by the list in its
+memory. It writes the file again every 10 seconds, with each change, and once more at a stop, until that succeeds, and
+the log says so at once and then at most every ten minutes. Only when the service ends before that, the next start goes
+by an old list: it may switch on a port that was switched off, or not know of one whose `on` was not confirmed.
 
 The next start first waits for an `snmpset` that outlived the last run, so that no old `off` comes after its `on`.
 The holds are in memory only: after a restart a port can be switched at once, except one that the service has switched on since.
@@ -164,6 +170,7 @@ Every error is `{"error": "<reason>"}`.
 | 403 | to switch a port: the token may only read, or the port is in `never_switch` |
 | 404 | no such endpoint |
 | 405 | the endpoint does not take this method: `power` takes only `POST`, the others only `GET` |
+| 408 | `power`: the body had not arrived after 10 seconds. Nothing was sent |
 | 429, 502, 504 | only from `power`: see there |
 | 500 | the gateway could not do it: for example, ping could not be run |
 | 503 | the gateway cannot do it now: too many pings, or no switch's reading ended in time. Try again in a few seconds |
@@ -196,8 +203,24 @@ If anything in the configuration is missing or wrong, it prints one line that sa
 That includes a machine with no address in the boards' network, so start it after the network is up.
 
 Only one service can run with a `state_dir`, and only it may switch the ports: the holds and the order of the writes are
-in its memory. Under systemd, `KillMode=mixed` lets a cycle that is under way end undisturbed at a stop. With the
-default, systemd ends its `snmpset` too: the port still ends on, but the caller may get a 502.
+in its memory. Under systemd, the unit needs these:
+
+```ini
+[Service]
+KillMode=mixed
+TimeoutStopSec=200
+Restart=on-failure
+```
+
+- `KillMode=mixed` lets a cycle that is under way end undisturbed at a stop. With the default, systemd ends its `snmpset`
+  too, and the caller may get a 502.
+- `TimeoutStopSec=200`: a stop finishes what is under way. With a switch that does not answer that can take 197 seconds:
+  10 for the request's body, 30 for the switch's other ports, 82 for the cycle, and 75 for the lease release. systemd's
+  own 90 seconds could kill the service in the middle of a cycle.
+- `Restart=on-failure` starts the service again after a crash, so that a noted port is not off for longer than needed.
+
+An SNMP program that never ends would hold a stop for ever, so systemd's limit ends it. If that was in a cycle, the port
+may be off until the next start, which finds its note and switches it on.
 
 ### The configuration file
 

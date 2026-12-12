@@ -9,10 +9,11 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 import pytest
 
-from fpgas_online_gw import state
+from fpgas_online_gw import app, state
 from tests.conftest import TOKEN
 from tests.test_cli import free_port
 
@@ -78,12 +79,13 @@ class Site:
             assert time.monotonic() < deadline, self.output.read_text()
             time.sleep(0.02)
 
-    def start(self):
+    def start(self, off_seconds=0.5):
         before = self.output.read_text().count("running on") if self.output.exists() else 0
         with open(self.output, "a") as f:
             service = subprocess.Popen(
-                [sys.executable, "-m", "fpgas_online_gw.cli", "serve", "--config", self.gateway.gw_yaml], stdout=f,
-                stderr=f, env=os.environ | {"PATH": f"{self.directory}:{os.environ['PATH']}"}, start_new_session=True)
+                [sys.executable, "-m", "tests.serve", str(off_seconds), "serve", "--config", self.gateway.gw_yaml],
+                cwd=Path(__file__).parent.parent, stdout=f, stderr=f, start_new_session=True,
+                env=os.environ | {"PATH": f"{self.directory}:{os.environ['PATH']}"})
         self.services.append(service)
         self.until(lambda: self.output.read_text().count("running on") > before or service.poll() is not None)
         assert service.poll() is None, self.output.read_text()
@@ -158,7 +160,7 @@ def test_a_sigterm_in_the_middle_of_a_cycle(site, hangs_up, to_the_group):
 
 
 def test_a_kill_when_the_port_is_off(site):
-    service = site.start()
+    service = site.start(off_seconds=60)
     site.ask("cycle").close()
     site.until(lambda: site.writes() == ["4 2"])
     service.kill()
@@ -208,7 +210,7 @@ def test_a_kill_in_the_middle_of_an_on(site):
 
 
 def test_a_cycle_whose_on_fails_is_ended_by_the_running_service(site):
-    site.start()
+    site.start(off_seconds=3)
     site.ask("cycle").close()
     site.until(lambda: site.writes() == ["4 2"])
     program = site.directory / "snmpset"
@@ -224,6 +226,30 @@ def test_a_cycle_whose_on_fails_is_ended_by_the_running_service(site):
     broken.replace(program)
     site.until(lambda: site.noted() == [])  # the pause is 10 seconds
     assert site.power() == "on"
+
+
+def test_a_body_that_never_arrives_does_not_hold_the_stop(site):
+    service = site.start()
+    caller = socket.create_connection(("127.0.0.1", site.port), timeout=20)
+    with caller:
+        caller.sendall(f"POST /api/ports/1/4/power HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {TOKEN}\r\n"
+                       'Content-Length: 16\r\n\r\n{"act'.encode())
+        time.sleep(0.5)
+        service.send_signal(signal.SIGTERM)
+        service.wait(app.BODY_WAIT + 8)
+        assert b"HTTP/1.1 408 " in caller.recv(65536)
+    assert site.writes() == []
+
+
+def test_a_caller_that_hangs_up_in_its_body_is_no_fault_of_the_service(site):
+    site.start()
+    with socket.create_connection(("127.0.0.1", site.port), timeout=20) as caller:
+        caller.sendall(f"POST /api/ports/1/4/power HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer {TOKEN}\r\n"
+                       'Content-Length: 16\r\n\r\n{"act'.encode())
+        time.sleep(0.3)
+    site.until(lambda: "400 token=web action=- result=refused" in site.output.read_text())
+    assert "Traceback" not in site.output.read_text()
+    assert site.writes() == []
 
 
 def test_the_service_answers_while_it_switches_on_what_was_left(site):

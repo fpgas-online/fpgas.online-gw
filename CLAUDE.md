@@ -38,6 +38,8 @@ It reads, and it switches the power of ports. Uploads, live events, the terminal
 - A token may read; anything else is a right of its own, checked in the endpoint (`config.power_tokens`).
 - A port that must end on is noted in `state_dir` before anything is sent, and struck off only when the switch has
   confirmed. No change may open a moment in which a killed service leaves a port off without a note.
+- The list in memory is what counts. A state file that cannot be written is out of date, and is written again until that
+  succeeds. Then a `cycle` is refused, but never an `on`.
 - A noted port is tried again in the background by one piece of code, `power._switch_on`, after a failed request and
   after a restart. A request always goes before it, and a confirmed "off" ends it.
 - A write that the switch did not confirm is an error. `power._write` is the only place that writes.
