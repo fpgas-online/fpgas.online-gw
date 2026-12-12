@@ -286,8 +286,9 @@ def test_a_board_that_sends_without_end(site, board):  # noqa: F811
 
     thread = threading.Thread(target=flood)
     thread.start()
-    failed(site.client().post(PATH + "x", content=FILE), 502, "no-answer")
+    failed(site.client().post(PATH + "x", content=FILE), 502, "no-answer", "sent more than")
     thread.join(20)
+    assert not thread.is_alive()
     assert len(sent) < 40
 
 
@@ -299,6 +300,15 @@ def test_an_interface_that_is_missing(site, board, monkeypatch):  # noqa: F811
 
 def test_the_port_is_free_while_the_board_still_hangs(site, board):  # noqa: F811
     site.limits(STEP_WAIT=0.5)
+    board.silent = True
+    with site.client() as client:  # noqa: F811
+        for _ in range(3):
+            failed(client.post(PATH + "x", content=FILE), 502, "no-answer")
+
+
+def test_the_port_is_free_when_paramikos_reading_thread_has_died(site, board, monkeypatch):  # noqa: F811
+    site.limits(STEP_WAIT=0.5)
+    monkeypatch.setattr(paramiko.Transport, "run", lambda transport: None)
     board.silent = True
     with site.client() as client:  # noqa: F811
         for _ in range(3):

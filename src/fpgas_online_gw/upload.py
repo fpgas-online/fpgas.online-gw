@@ -8,6 +8,7 @@ limit is outside that thread. A step that takes too long is ended by cutting the
 
 import asyncio
 import base64
+import errno
 import fnmatch
 import logging
 import os
@@ -134,7 +135,8 @@ class _LimitedSocket(socket.socket):
         data = super().recv(*args)
         self.received += len(data)
         if self.received > MOST_FROM_BOARD:
-            raise ConnectionError(f"the board sent more than {MOST_FROM_BOARD} bytes")
+            # with an errno: paramiko's reading thread takes one for granted, and dies without a word when it is missing
+            raise OSError(errno.EMSGSIZE, f"the board sent more than {MOST_FROM_BOARD} bytes")
         return data
 
 
@@ -218,6 +220,9 @@ class _Link:
             self._socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass  # it was not connected, or is not any more
+        # paramiko's reading thread sees that, and tells all who wait. If it has died, nobody else does.
+        if self._transport and not self._transport.is_alive():
+            self._transport.close()
 
     def close(self):
         if self._transport:
