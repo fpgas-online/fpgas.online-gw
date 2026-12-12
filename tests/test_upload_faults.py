@@ -1,6 +1,7 @@
 """Uploads that go wrong at the board, at the caller, or in the number of them."""
 
 import asyncio
+import os
 import threading
 import time
 
@@ -12,6 +13,7 @@ from fpgas_online_gw import upload
 from fpgas_online_gw.app import create_app
 from fpgas_online_gw.config import load_config
 from tests.conftest import TOKEN
+from tests.test_cli import README
 from tests.test_power import until
 from tests.test_upload import (  # noqa: F401 (fixtures)
     FILE,
@@ -110,6 +112,106 @@ def test_a_board_that_has_less_than_it_confirmed(client, board, old):  # noqa: F
     assert board.files() == OLD
 
 
+def test_what_a_board_says_is_cut_and_cleaned(site, board, lines, caplog, monkeypatch):  # noqa: F811
+    """Its words come into the answer and the log. However long they are, the event loop has no work with them."""
+    words = "ab\x1b[31m\nresult=stored " * 40_000
+
+    def answer(sftp, kind, number):
+        if kind == paramiko.sftp.CMD_OPEN:
+            sftp._send_status(number, paramiko.SFTP_FAILURE, words)
+            return True
+
+    cleaned, real = [], upload.ports.without_community
+    monkeypatch.setattr(upload.ports, "without_community",
+                        lambda text: cleaned.append((len(text), threading.current_thread().name)) or real(text))
+    board.instead = answer
+    error = site.client().post(PATH + "x", content=FILE).json()["error"]
+    assert "ab[31m result=stored ab[31m" in error
+    assert error.isprintable()
+    assert len(error) < 500
+    assert all(length <= 1000 and "ThreadPoolExecutor" in thread for length, thread in cleaned)
+    assert len(lines()) == 1
+    assert all(len(record.getMessage()) < 600 and record.getMessage().isprintable() for record in caplog.records)
+
+
+def test_a_flood_of_small_messages_does_not_keep_the_port(site, board, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(upload, "MOST_FROM_BOARD", 2**30)  # so that only the end of the upload ends it
+    site.limits(STEP_WAIT=1, REMOVE_WAIT=0.2)
+    flood = (b"\0\0\0\x05" + bytes([paramiko.sftp.CMD_STATUS]) + (99999).to_bytes(4, "big")) * 10_000
+
+    def answer(sftp, kind, number):
+        if kind == paramiko.sftp.CMD_OPEN:
+            while True:
+                sftp.sock.sendall(flood)
+
+    board.instead = answer
+    late, recv = [], paramiko.Channel.recv
+
+    def noted_recv(channel, size):
+        if getattr(channel.get_transport().sock, "ended", False):
+            late.append(size)
+        return recv(channel, size)
+
+    monkeypatch.setattr(paramiko.Channel, "recv", noted_recv)
+    uploads = []
+    real = upload.Uploads.__init__
+    monkeypatch.setattr(upload.Uploads, "__init__", lambda self, *args: uploads.append(self) or real(self, *args))
+    with site.client() as client:  # noqa: F811
+        failed(client.post(PATH + "x", content=FILE), 502, "transfer", "nothing more for 1 seconds")
+        time.sleep(1)  # the README's promise
+        assert uploads[0]._under_way == set()
+    assert len(late) <= 1  # what had arrived is left as it is
+
+
+def test_what_a_board_may_send_grows_with_what_it_confirms(site, board, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(upload, "MOST_FROM_BOARD", 10_000)
+    client = site.client()  # noqa: F811
+    # each part is a write, and about 100 bytes from the board
+    assert client.post(PATH + "x", content=iter([b"x" * 1000] * 300)).status_code == 200
+    assert board.files() == {"x": b"x" * 300_000}
+
+
+def test_the_port_is_free_only_when_the_thread_has_ended(site, board, monkeypatch):  # noqa: F811
+    """So there are never more threads than MOST_UPLOADS. The answer does not wait for it longer than CLOSE_WAIT."""
+    site.limits(CLOSE_WAIT=0.2)
+    end, real = threading.Event(), upload._Link.close
+    monkeypatch.setattr(upload._Link, "close", lambda link: end.wait(20) and real(link))
+    with site.client() as client:  # noqa: F811
+        began = time.monotonic()
+        assert client.post(PATH + "x", content=FILE).status_code == 200
+        assert time.monotonic() - began < 5
+        failed(client.post(PATH + "x", content=FILE), 409, "under-way")
+        end.set()
+        until(lambda: client.post(PATH + "x", content=FILE).status_code == 200)
+
+
+def test_the_file_under_the_services_own_name_is_a_new_one(client, board):  # noqa: F811
+    assert client.post(PATH + "x", content=FILE).status_code == 200
+    assert [flags & os.O_EXCL for flags in board.flags] == [os.O_EXCL]
+
+
+def test_a_rename_that_comes_after_the_next_upload(site, board, old):  # noqa: F811
+    """The board stalls in the first one's rename, and does it when the second one has ended: the second one stays."""
+    site.limits(STEP_WAIT=0.5, REMOVE_WAIT=0.2)
+    end, stalled = threading.Event(), []
+
+    def stall():
+        if not stalled:
+            stalled.append(1)
+            end.wait(20)
+            stalled.append(2)
+
+    board.before_rename = stall
+    with site.client() as client:  # noqa: F811
+        failed(client.post(PATH + "x", content=b"first"), 502, "transfer", "may have a copy as Uploads/.fpgas-gw-")
+        assert client.post(PATH + "x", content=b"second").status_code == 200
+        assert board.files() == {"x": b"second"}
+        end.set()
+        until(lambda: len(stalled) == 2)
+        time.sleep(0.3)
+        assert board.files() == {"x": b"second"}
+
+
 def test_a_board_without_the_directory(client, board):  # noqa: F811
     board.uploads.rmdir()
     failed(client.post(PATH + "x", content=FILE), 502, "transfer", "0 bytes", "Nothing of it is left")
@@ -143,8 +245,14 @@ def test_the_limit_of_the_whole(site, board, old, lines):  # noqa: F811
     assert lines()[0].endswith("result=too-long")
 
 
-def test_the_times_add_up_to_less_than_the_callers_nginx_waits():
-    assert upload.WHOLE_WAIT + upload.REMOVE_WAIT + upload.CLOSE_WAIT < 60
+def test_the_times_are_the_readmes():
+    whole = upload.WHOLE_WAIT + upload.REMOVE_WAIT + upload.CLOSE_WAIT
+    assert whole < 60  # the caller's nginx
+    for text in (f"Every answer comes within {whole} seconds", f"not ended after {upload.WHOLE_WAIT} seconds",
+                 f"silent for {upload.STEP_WAIT} seconds", f"still answers within {upload.REMOVE_WAIT} seconds",
+                 f"reads on for at most {app_module.LINGER} seconds",
+                 f"at most {upload.CLOSE_WAIT} second after the answer"):
+        assert text in README, text
 
 
 def test_a_file_that_is_too_large(client, board, old):  # noqa: F811

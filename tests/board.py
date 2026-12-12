@@ -32,6 +32,14 @@ class _Login(paramiko.ServerInterface):
     check_channel_shell_request = check_channel_exec_request
 
 
+class _Sftp(paramiko.SFTPServer):
+    """It can answer a request with whatever bytes a test wants, as a board can where a visitor is root."""
+
+    def _process(self, kind, request_number, msg):
+        if not self.server.board.instead or not self.server.board.instead(self, kind, request_number):
+            super()._process(kind, request_number, msg)
+
+
 class _File(paramiko.SFTPHandle):
     def write(self, offset, data):
         if self.board.before_write:
@@ -49,6 +57,7 @@ class _Files(paramiko.SFTPServerInterface):
         return self.board.home / path
 
     def open(self, path, flags, attr):
+        self.board.flags.append(flags)
         try:
             file = os.fdopen(os.open(self._path(path), flags, 0o644), "wb")
         except OSError as exc:
@@ -86,7 +95,8 @@ class Board:
         self.accepts = accepts  # the key that may log in
         self.host_key = paramiko.ECDSAKey.generate()
         self.more_host_keys = []
-        self.logins, self.commands, self.paths = [], [], []
+        self.logins, self.commands, self.paths, self.flags = [], [], [], []
+        self.instead = None  # a function of (the sftp server, the kind of a request, its number): whether it did it
         self.before_write = self.before_rename = None
         self.size_is_off_by = 0
         self.silent = False
@@ -109,7 +119,7 @@ class Board:
             transport = paramiko.Transport(connection)
             for key in [self.host_key, *self.more_host_keys]:
                 transport.add_server_key(key)
-            transport.set_subsystem_handler("sftp", paramiko.SFTPServer, _Files)
+            transport.set_subsystem_handler("sftp", _Sftp, _Files)
             transport.start_server(event=threading.Event(), server=_Login(self))
 
     def vanish(self):
