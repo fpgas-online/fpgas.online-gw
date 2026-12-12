@@ -22,6 +22,53 @@ def test_a_whole_file(gateway):
     assert config.board_network == "10.21"
     assert config.netconsole_dir == gateway.console
     assert config.tokens == {"web": bytes.fromhex(SHA256)}
+    assert config.power_tokens == {"web"}
+    assert config.state_dir == gateway.state
+    assert config.never_switch == frozenset()
+    assert config.lease_release is False
+
+
+def test_a_token_that_only_reads(gateway):
+    gateway.write(tokens=[{"name": "web", "sha256": SHA256, "rights": ["read"]}])
+    config = load_config(gateway.gw_yaml)
+    assert list(config.tokens) == ["web"]
+    assert config.power_tokens == frozenset()
+
+
+def test_ports_never_to_switch(gateway):
+    gateway.write(never_switch=[[1, 4], [2, 1]])
+    assert load_config(gateway.gw_yaml).never_switch == {(1, 4), (2, 1)}
+
+
+@pytest.mark.parametrize("value", [
+    None, {}, 5, [1, 4], [[1]], [[1, 4, 5]], [["1", 4]], [[1, True]], [[1, 0]], [[1, 4.0]], [[1, 4], [1, 4]],
+])
+def test_a_bad_never_switch(gateway, value):
+    gateway.write(never_switch=value)
+    assert "'never_switch'" in refused(gateway)
+
+
+def test_the_lease_release_is_the_one_key_that_may_be_missing(gateway):
+    for value in (True, False):
+        gateway.write(lease_release=value)
+        assert load_config(gateway.gw_yaml).lease_release is value
+    for value in (None, "yes", 1):
+        gateway.write(lease_release=value)
+        assert "'lease_release'" in refused(gateway)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+def test_a_state_directory_that_may_not_be_written(gateway):
+    gateway.state.chmod(0o555)
+    try:
+        assert "may not be written" in refused(gateway)
+    finally:
+        gateway.state.chmod(0o755)
+
+
+def test_a_state_directory_that_is_not_there(gateway):
+    gateway.state.rmdir()
+    assert "'state_dir'" in refused(gateway)
 
 
 def test_no_receiver_is_said_with_null(gateway):
@@ -45,7 +92,8 @@ def test_a_file_that_is_not_text(gateway):
     refused(gateway)
 
 
-@pytest.mark.parametrize("key", ["port", "board_network", "netconsole_dir", "tokens"])
+@pytest.mark.parametrize("key", ["port", "board_network", "netconsole_dir", "state_dir", "never_switch",
+                                 "tokens"])
 def test_every_key_is_needed(gateway, key):
     del gateway.settings[key]
     gateway.write()
@@ -64,6 +112,7 @@ def test_an_unknown_key(gateway):
     ("board_network", "10.21\n"),
     ("board_network", "10.021"), ("board_network", "example.org"),
     ("netconsole_dir", ""), ("netconsole_dir", "relative/dir"), ("netconsole_dir", 5), ("netconsole_dir", "/\0"),
+    ("state_dir", None), ("state_dir", ""), ("state_dir", "relative/dir"), ("state_dir", 5), ("state_dir", "/\0"),
 ])
 def test_a_bad_value(gateway, key, value):
     gateway.write(**{key: value})
@@ -108,19 +157,24 @@ def test_a_key_given_twice_in_a_token(gateway):
 
 
 def test_the_sha256_of_nothing(gateway):
-    gateway.write(tokens=[{"name": "web", "sha256": hashlib.sha256(b"").hexdigest()}])
+    gateway.write(tokens=[entry(sha256=hashlib.sha256(b"").hexdigest())])
     assert "empty text" in refused(gateway)
+
+
+def entry(**changes):
+    return {"name": "web", "sha256": SHA256, "rights": ["read"]} | changes
 
 
 @pytest.mark.parametrize("tokens", [
     [], None, {"web": SHA256}, ["web"],
-    [{"name": "web"}], [{"sha256": SHA256}],
-    [{"name": "web", "sha256": SHA256, "until": "2027"}],
-    [{"name": "", "sha256": SHA256}], [{"name": "We b", "sha256": SHA256}], [{"name": 5, "sha256": SHA256}],
-    [{"name": "web", "sha256": SHA256[:-1]}], [{"name": "web", "sha256": SHA256.upper()}],
-    [{"name": "web", "sha256": 5}],
-    [{"name": "web", "sha256": SHA256}, {"name": "web", "sha256": "0" * 64}],
-    [{"name": "web", "sha256": SHA256}, {"name": "other", "sha256": SHA256}],
+    [{"name": "web"}], [{"sha256": SHA256}], [{"name": "web", "sha256": SHA256}],
+    [entry(until="2027")],
+    [entry(name="")], [entry(name="We b")], [entry(name=5)],
+    [entry(sha256=SHA256[:-1])], [entry(sha256=SHA256.upper())], [entry(sha256=5)],
+    [entry(), entry(sha256="0" * 64)],
+    [entry(), entry(name="other")],
+    [entry(rights=None)], [entry(rights=[])], [entry(rights="read")], [entry(rights=["power"])],
+    [entry(rights=["read", "write"])], [entry(rights=["read", "read"])], [entry(rights=[["read"]])],
 ])
 def test_bad_tokens(gateway, tokens):
     gateway.write(tokens=tokens)
@@ -128,7 +182,7 @@ def test_bad_tokens(gateway, tokens):
 
 
 @pytest.mark.parametrize("tokens", [
-    [{"name": "web", "sha256": TOKEN}], [{"name": "web", TOKEN: "x"}], [{"name": TOKEN + " ", "sha256": SHA256}],
+    [entry(sha256=TOKEN)], [{"name": "web", TOKEN: "x"}], [entry(name=TOKEN + " ")], [entry(rights=[TOKEN])],
     [TOKEN],
 ])
 def test_a_token_put_in_the_file_by_mistake_is_not_repeated(gateway, tokens):

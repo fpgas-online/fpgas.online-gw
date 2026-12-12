@@ -23,10 +23,13 @@ class Gateway:
     def __init__(self, directory):
         self.console = directory / "netconsole"
         self.console.mkdir()
+        self.state = directory / "state"
+        self.state.mkdir()
         self.gw_yaml = directory / "gw.yaml"
         self.switches_yml = directory / "switches.yml"
         self.settings = {"port": 8090, "board_network": "10.21", "netconsole_dir": str(self.console),
-                         "tokens": [{"name": "web", "sha256": SHA256}]}
+                         "state_dir": str(self.state), "never_switch": [],
+                         "tokens": [{"name": "web", "sha256": SHA256, "rights": ["read", "power"]}]}
         self.write()
         self.write_switches(SWITCHES)
 

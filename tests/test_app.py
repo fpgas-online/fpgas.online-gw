@@ -75,7 +75,7 @@ def test_a_route_added_later_needs_a_token_too(app):
 
 
 def test_one_token_is_taken_back_alone(gateway):
-    other = {"name": "other", "sha256": "0" * 64}
+    other = {"name": "other", "sha256": "0" * 64, "rights": ["read"]}
     mine = gateway.settings["tokens"]
     gateway.write(tokens=[*mine, other])
     assert TestClient(create_app(load_config(gateway.gw_yaml)), headers=AUTH).get("/none").status_code == 404

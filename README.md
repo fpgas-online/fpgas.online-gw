@@ -118,7 +118,7 @@ That includes a machine with no address in the boards' network, so start it afte
 
 ### The configuration file
 
-Every key is needed. An unknown key, or a key given twice, is an error.
+Every key but `lease_release` is needed. An unknown key, or a key given twice, is an error.
 
 ```yaml
 # the TCP port on 127.0.0.1
@@ -128,9 +128,18 @@ board_network: "10.21"
 # where the netconsole receiver stores its files: a directory that the service's user can read.
 # null when the gateway has no receiver
 netconsole_dir: /var/log/netconsole
+# A directory of this service's own, that its user can write and that outlives a restart of the machine.
+# It holds the list of ports that the service still has to switch on.
+state_dir: /var/lib/fpgas-gw
+# [switch, port]: access ports that the service refuses to switch. [] for none.
+never_switch:
+  - [1, 12]
+# true: release the port's DHCP leases when a port was switched off. Without this key nothing is called.
+lease_release: true
 # one for each web server; `fpgas-gw token <name>` makes the line
 tokens:
-  - {name: "web", sha256: "0000000000000000000000000000000000000000000000000000000000000000"}
+  - {name: "web", sha256: "0000000000000000000000000000000000000000000000000000000000000000", rights: [read, power]}
+  - {name: "status-page", sha256: "1111111111111111111111111111111111111111111111111111111111111111", rights: [read]}
 ```
 
 ### The switches
@@ -150,6 +159,9 @@ A site whose switch is not in such a file (the older single-switch setup) cannot
 
 `fpgas-gw token <name>` prints a new token once, and the line for `tokens`. The token goes to the web server, the line
 into the gateway's file. To take one web server's token back, remove its line. Restart the service after either.
+
+A token has the rights `[read]` or `[read, power]`. Only the second can switch a port: `fpgas-gw token --power <name>`
+prints such a line.
 
 ## Why it is like this
 

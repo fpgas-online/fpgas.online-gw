@@ -83,13 +83,14 @@ def test_a_poe_package_that_does_not_fit_stops(gateway, started, capsys, monkeyp
     assert "a_new_field" in stopped_with(capsys, gateway, started)
 
 
-def test_a_token_and_its_line_for_the_file(gateway, capsys):
-    assert cli.main(["token", "web-2"]) == 0
+@pytest.mark.parametrize("option, rights", [([], ["read"]), (["--power"], ["read", "power"])])
+def test_a_token_and_its_line_for_the_file(gateway, capsys, option, rights):
+    assert cli.main(["token", "web-2", *option]) == 0
     printed = capsys.readouterr().out
     token = re.search(r"^  (\S{43,})$", printed, re.M)[1]
     assert printed.count(token) == 1
     entry = yaml.safe_load(re.search(r"^  - \{.*\}$", printed, re.M)[0])
-    assert entry == [{"name": "web-2", "sha256": hashlib.sha256(token.encode()).hexdigest()}]
+    assert entry == [{"name": "web-2", "sha256": hashlib.sha256(token.encode()).hexdigest(), "rights": rights}]
     gateway.write(tokens=entry)
     assert list(load_config(gateway.gw_yaml).tokens) == ["web-2"]
 
@@ -138,8 +139,13 @@ def test_the_real_service_answers_on_127_0_0_1_only_and_logs_no_token(gateway, t
 def test_the_readmes_configuration_file_is_one_the_service_takes(tmp_path):
     example = re.search(r"```yaml\n(.*?)```", README, re.S)[1]
     path = tmp_path / "gw.yaml"
-    path.write_text(example.replace("/var/log/netconsole", str(tmp_path)))
-    assert load_config(path).tokens
+    for directory in ("/var/log/netconsole", "/var/lib/fpgas-gw"):
+        assert directory in example
+        example = example.replace(directory, str(tmp_path))
+    path.write_text(example)
+    config = load_config(path)
+    assert config.power_tokens < set(config.tokens)  # one of each kind
+    assert config.lease_release
 
 
 def test_the_readme_names_every_endpoint(gateway):
