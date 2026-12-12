@@ -65,7 +65,7 @@ def test_a_missing_community_stops(gateway, started, capsys, monkeypatch):
     assert "FPGAS_SWITCH_COMMUNITY_1" in stopped_with(capsys, gateway, started)
 
 
-@pytest.mark.parametrize("program", ["ip", "ping", "snmpget", "snmpbulkwalk"])
+@pytest.mark.parametrize("program", ["ip", "ping", "snmpget", "snmpbulkwalk", "snmpset"])
 def test_a_missing_program_stops(gateway, started, capsys, monkeypatch, program):
     monkeypatch.setattr(cli.shutil, "which", lambda p: None if p == program else p)
     assert program in stopped_with(capsys, gateway, started)
@@ -78,18 +78,50 @@ def test_a_machine_that_is_not_on_the_boards_network_stops(gateway, started, cap
     assert "no address in 10.21" in stopped_with(capsys, gateway, started)
 
 
+def test_a_port_never_to_switch_that_is_a_trunk_stops(gateway, started, capsys):
+    gateway.write(never_switch=[[1, 5]])
+    assert "'never_switch': switch 1 port 5" in stopped_with(capsys, gateway, started)
+
+
+def test_a_lease_release_without_its_script_stops(gateway, started, capsys, monkeypatch, tmp_path):
+    gateway.write(lease_release=True)
+    monkeypatch.setattr(cli.release, "SUDO", str(gateway.gw_yaml))
+    monkeypatch.setattr(cli.release, "SCRIPT", str(tmp_path / "fpgas-release-port-lease"))
+    assert "fpgas-release-port-lease" in stopped_with(capsys, gateway, started)
+    (tmp_path / "fpgas-release-port-lease").touch()
+    assert cli.main(["serve", "--config", str(gateway.gw_yaml)]) == 0
+
+
+def test_a_broken_state_file_stops(gateway, started, capsys):
+    (gateway.state / cli.state.NAME).write_text("{")
+    assert "see that every board has its power" in stopped_with(capsys, gateway, started)
+
+
+def test_a_second_service_stops(gateway, started, capsys):
+    with cli.state.only_one(gateway.state):
+        assert "another fpgas-gw" in stopped_with(capsys, gateway, started)
+
+
+def test_a_write_of_an_earlier_run_is_waited_for_before_the_start(gateway, started, monkeypatch):
+    monkeypatch.setattr(cli.state, "wait_for_earlier_writes", lambda: started.append("waited"))
+    assert cli.main(["serve", "--config", str(gateway.gw_yaml)]) == 0
+    assert started[0] == "waited"
+    assert len(started) == 2
+
+
 def test_a_poe_package_that_does_not_fit_stops(gateway, started, capsys, monkeypatch):
     monkeypatch.setitem(cli.ports._USED, cli.ports.PortView, {"port", "a_new_field"})
     assert "a_new_field" in stopped_with(capsys, gateway, started)
 
 
-def test_a_token_and_its_line_for_the_file(gateway, capsys):
-    assert cli.main(["token", "web-2"]) == 0
+@pytest.mark.parametrize("option, rights", [([], ["read"]), (["--power"], ["read", "power"])])
+def test_a_token_and_its_line_for_the_file(gateway, capsys, option, rights):
+    assert cli.main(["token", "web-2", *option]) == 0
     printed = capsys.readouterr().out
     token = re.search(r"^  (\S{43,})$", printed, re.M)[1]
     assert printed.count(token) == 1
     entry = yaml.safe_load(re.search(r"^  - \{.*\}$", printed, re.M)[0])
-    assert entry == [{"name": "web-2", "sha256": hashlib.sha256(token.encode()).hexdigest()}]
+    assert entry == [{"name": "web-2", "sha256": hashlib.sha256(token.encode()).hexdigest(), "rights": rights}]
     gateway.write(tokens=entry)
     assert list(load_config(gateway.gw_yaml).tokens) == ["web-2"]
 
@@ -138,10 +170,16 @@ def test_the_real_service_answers_on_127_0_0_1_only_and_logs_no_token(gateway, t
 def test_the_readmes_configuration_file_is_one_the_service_takes(tmp_path):
     example = re.search(r"```yaml\n(.*?)```", README, re.S)[1]
     path = tmp_path / "gw.yaml"
-    path.write_text(example.replace("/var/log/netconsole", str(tmp_path)))
-    assert load_config(path).tokens
+    for directory in ("/var/log/netconsole", "/var/lib/fpgas-gw"):
+        assert directory in example
+        example = example.replace(directory, str(tmp_path))
+    path.write_text(example)
+    config = load_config(path)
+    assert config.power_tokens < set(config.tokens)  # one of each kind
+    assert config.lease_release
 
 
 def test_the_readme_names_every_endpoint(gateway):
     for route in create_app(load_config(gateway.gw_yaml)).routes:
-        assert f"GET {route.path}".replace("{", "<").replace("}", ">") in README
+        method, = route.methods - {"HEAD"}
+        assert f"### `{method} {route.path}".replace("{", "<").replace("}", ">") in README

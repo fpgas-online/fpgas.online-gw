@@ -14,7 +14,7 @@ from snmp_switch import dashboard
 from snmp_switch.switches import PoeNotABoardPort, PoeRequestError
 
 from fpgas_online_gw import ports
-from fpgas_online_gw.errors import BusyError, ConfigError
+from fpgas_online_gw.errors import BusyError, ConfigError, GatewayError
 from tests.conftest import SWITCHES
 
 
@@ -384,3 +384,87 @@ def test_a_file_that_breaks_while_the_service_runs_is_a_fault_not_a_refusal(gate
         ports.board_port("1", "1", "10.21")
     with pytest.raises(ConfigError):
         ports.Readings().all()
+
+
+def test_never_switch_takes_access_ports_only(gateway):
+    ports.check({(1, 4), (2, 2)})
+    for wrong in [(1, 5), (1, 6), (1, 7), (1, 51), (3, 1)]:
+        with pytest.raises(ConfigError, match=f"'never_switch': switch {wrong[0]} port {wrong[1]} is not"):
+            ports.check({(1, 4), wrong})
+
+
+def test_the_switch_of_a_port_is_known_before_the_first_write(gateway, monkeypatch):
+    switch = Switch()
+    switch.set_poe = lambda port, on: switch.poe.__setitem__(port - 1, power(port, on, PoEDetect.SEARCHING))
+    monkeypatch.setattr("snmp_switch.switches.library_switch", lambda spec: switch)
+    opened = ports.open_power(ports.board_port("1", "4", "10.21"))
+    gateway.switches_yml.unlink()  # between "off" and "on"
+    assert (opened.set(False), opened.set(True)) == ("off", "on")
+
+
+def test_a_switch_added_without_its_community_is_the_gateways_fault(gateway, monkeypatch):
+    monkeypatch.delenv("FPGAS_SWITCH_COMMUNITY_1")
+    with pytest.raises(GatewayError, match="FPGAS_SWITCH_COMMUNITY_1"):
+        ports.open_power(ports.board_port("1", "4", "10.21"))
+
+
+def test_a_kept_reading_is_not_given_after_a_write(switches):
+    readings = ports.Readings()
+    assert by_port(readings.all())[1, 4]["power"] == "on"
+    switches[1].poe[3] = power(4, False, PoEDetect.DISABLED)
+    written_at = datetime.now().astimezone()
+    readings.written(1)
+    reading = by_port(readings.all())[1, 4]
+    assert reading["power"] == "off"
+    assert datetime.fromisoformat(reading["read_at"]) >= written_at
+    readings.all()
+    assert (switches[1].reads, switches[2].reads) == (2, 1)  # and the new one is kept; the other switch's still is
+
+
+def test_a_reading_under_way_during_a_write_is_not_given_to_a_caller_after_it(switches, monkeypatch):
+    read, reading, written = ports.read_switch, threading.Event(), threading.Event()
+    running = []
+
+    def read_switch(index):
+        running.append(index)
+        assert running.count(1) == 1 or index != 1 or written.is_set()
+        view = read(index)
+        if index == 1 and not written.is_set():
+            reading.set()
+            written.wait(10)
+            time.sleep(0.3)  # still under way when the caller after the write comes
+        return view
+
+    monkeypatch.setattr(ports, "read_switch", read_switch)
+    readings = ports.Readings()
+    with ThreadPoolExecutor(1) as pool:
+        before = pool.submit(readings.all)
+        assert reading.wait(10)
+        switches[1].poe[3] = power(4, False, PoEDetect.DISABLED)
+        at = datetime.now().astimezone()
+        readings.written(1)
+        written.set()
+        after = by_port(readings.all())[1, 4]
+        assert after["power"] == "off"
+        assert datetime.fromisoformat(after["read_at"]) >= at
+        # the caller from before the write waits for one reading only, and its time says that it is from before
+        old = by_port(before.result(10))[1, 4]
+        assert old["power"] == "on"
+        assert datetime.fromisoformat(old["read_at"]) < at
+    assert running.count(1) == 2
+
+
+def test_the_second_reading_does_not_make_the_wait_longer(switches, monkeypatch):
+    read = ports.read_switch
+    monkeypatch.setattr(ports, "read_switch", lambda index: time.sleep(1.2 if index == 1 else 0) or read(index))
+    monkeypatch.setattr(ports, "WAIT", 1.5)
+    readings = ports.Readings()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(readings.all)
+        time.sleep(0.1)
+        readings.written(1)
+        began = time.monotonic()
+        by = by_port(readings.all())  # 1.1 s for the old reading, then 1.2 s for the new one
+        assert time.monotonic() - began < 2
+    assert "did not end" in by[1, 4]["error"]
+    assert by[2, 1]["power"] == "on"
