@@ -19,7 +19,6 @@ import stat
 import time
 import traceback
 import unicodedata
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -180,7 +179,7 @@ class _Link:
         self._host_keys = settings.keys_of(board.address)
         self._transport = self._sftp = self._file = None
         # No visitor's name starts with a dot, and no two uploads have the same one. So what an old connection still
-        # writes on a board that comes back late never gets into another upload's file. Its rename: see create().
+        # writes on a board that comes back late never gets into another upload's file. Its rename: see Uploads._store.
         self.temporary = f"{DIRECTORY}/.fpgas-gw-{secrets.token_hex(8)}"
         self._socket = _LimitedSocket(socket.AF_INET, socket.SOCK_STREAM)
         # Without this the system holds back the small last part of each piece until the board has confirmed the rest,
@@ -218,17 +217,21 @@ class _Link:
         if not transport.is_authenticated():
             raise UploadError(502, "login", "the board answered, but refused the gateway's ssh key")
 
-    def create(self, earlier):
-        """Begin the file. `earlier`: names of the service's own that uploads before this one may have left here. They
-        are removed first, so that no old connection can still rename one, over a newer file."""
+    def open(self):
         channel = self._transport.open_session()
         channel.invoke_subsystem("sftp")
         self._sftp = paramiko.SFTPClient(_EndingChannel(channel, self._socket))
-        for name in earlier:
-            try:
-                self._sftp.remove(name)
-            except OSError:
-                pass  # most are not there: the board has restarted since
+
+    def settle(self, name):
+        """Remove `name`. It ends well also when the board refuses."""
+        try:
+            self._sftp.remove(name)
+        except OSError:
+            if self._sftp.get_channel().closed:  # no answer of the board's
+                raise
+            # most are not there: the board has restarted since
+
+    def create(self):
         self._file = self._sftp.open(self.temporary, "wbx")  # x: a new file, never one that is there
 
     def write(self, piece):
@@ -296,7 +299,9 @@ class Uploads:
     def __init__(self, settings):
         self._settings = settings
         self._under_way = set()  # (switch, port)
-        self._left = defaultdict(list)  # {(switch, port): the own names that may be left on its board}
+        # {(switch, port): the service's own name for a part that may be left on its board}. One is enough: an upload
+        # begins a part only when the one before is settled.
+        self._left = {}
 
     async def store(self, board, name, declared, parts, gone, notes):
         """Write `parts`, an asynchronous iterator of bytes, to DIRECTORY/`name` on the board of a ports.BoardPort.
@@ -314,11 +319,11 @@ class Uploads:
         upload = _Upload(_Link(board, self._settings), notes)
         self._under_way.add(key)
         try:
-            return await self._store(upload, self._left[key], name, declared, parts, gone)
+            return await self._store(upload, key, name, declared, parts, gone)
         except UploadError as exc:
             undone = await upload.undo()
             if upload.left:
-                self._left[key].append(upload.left)
+                self._left[key] = upload.left
             raise UploadError(exc.status, exc.fault, f"switch {board.switch} port {board.port}: {exc}. "
                                                      f"{undone}") from exc
         finally:
@@ -329,10 +334,13 @@ class Uploads:
         return UploadError(413, "too-large", f"the file has more than {self._settings.max_bytes} bytes, the most that "
                                              "this gateway takes")
 
-    async def _store(self, upload, earlier, name, declared, parts, gone):
+    async def _store(self, upload, key, name, declared, parts, gone):
         await upload.connect()
-        await upload.create(tuple(earlier))
-        earlier.clear()
+        if key in self._left:
+            # so that no old connection can still rename it, over a newer file
+            await upload.settle(self._left[key])
+            del self._left[key]
+        await upload.create()
         arrived = 0
         while part := await upload.next(parts):
             arrived += len(part)
@@ -403,10 +411,15 @@ class _Upload:
             await self._run(late, self._link.connect)
         except _StepFailed as exc:
             raise UploadError(502, "no-answer", f"the board did not answer ({exc})") from None
+        await self._transfer(self._link.open)
 
-    async def create(self, earlier):
+    async def settle(self, name):
+        """Returns when the board has removed what an earlier upload may have left as `name`, or has refused to."""
+        await self._transfer(self._link.settle, name)
+
+    async def create(self):
         self._begun = True
-        await self._transfer(self._link.create, earlier)
+        await self._transfer(self._link.create)
 
     async def next(self, parts):
         """The next part of the body; b"" at its end."""

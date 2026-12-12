@@ -145,13 +145,14 @@ def test_a_flood_of_small_messages_does_not_keep_the_port(site, board, monkeypat
                 sftp.sock.sendall(flood)
 
     board.instead = answer
-    late, recv = [], paramiko.Channel.recv
+    was_cut, late, cut, recv = [], [], upload._Link.cut, paramiko.Channel.recv
 
     def noted_recv(channel, size):
-        if getattr(channel.get_transport().sock, "ended", False):
+        if was_cut and not channel.get_transport().server_mode:  # not the board's own end
             late.append(size)
         return recv(channel, size)
 
+    monkeypatch.setattr(upload._Link, "cut", lambda link: cut(link) or was_cut.append(1))
     monkeypatch.setattr(paramiko.Channel, "recv", noted_recv)
     uploads = []
     real = upload.Uploads.__init__
@@ -160,6 +161,7 @@ def test_a_flood_of_small_messages_does_not_keep_the_port(site, board, monkeypat
         failed(client.post(PATH + "x", content=FILE), 502, "transfer", "nothing more for 1 seconds")
         time.sleep(1)  # the README's promise
         assert uploads[0]._under_way == set()
+    assert was_cut
     assert len(late) <= 1  # what had arrived is left as it is
 
 
@@ -211,6 +213,77 @@ def test_a_rename_that_comes_after_the_next_upload(site, board, old):  # noqa: F
         assert board.files() == {"x": b"second"}
 
 
+def test_an_exception_that_is_not_foreseen(site, board, caplog, monkeypatch):  # noqa: F811
+    """The log says where, and only the first words of what a board may have put in it."""
+    def size(link):
+        raise ValueError("\x1b[31mwords " * 10_000)
+
+    monkeypatch.setattr(upload._Link, "size", size)
+    failed(site.client().post(PATH + "x", content=FILE), 502, "transfer", "[31mwords", LEFT_AS_IT_WAS)
+    record, = [record for record in caplog.records if "not foreseen" in record.getMessage()]
+    assert "ValueError" in record.getMessage()
+    assert ", in size\n" in record.getMessage()
+    assert "\x1b" not in record.getMessage()
+    assert record.getMessage().count("words") < 30
+    assert record.exc_info is None
+
+
+def leave_a_part(client, board):  # noqa: F811
+    """An upload that ends with the board gone. The name of what is left there."""
+    board.before_write = lambda offset, data: board.vanish()
+    error = client.post(PATH + "x", content=FILE).json()["error"]
+    board.before_write = None
+    return error[error.index("Uploads/.fpgas-gw-"):]
+
+
+def test_the_next_upload_removes_what_was_left_once(site, board):  # noqa: F811
+    with site.client() as client:  # noqa: F811
+        left = leave_a_part(client, board)
+        assert [f"Uploads/{name}" for name in board.files()] == [left]
+        for _ in range(2):
+            assert client.post(PATH + "x", content=FILE).status_code == 200
+            assert board.removals == [left]
+            assert board.files() == {"x": FILE}
+
+
+@pytest.mark.parametrize("refusal", [
+    paramiko.SFTP_NO_SUCH_FILE, paramiko.SFTP_PERMISSION_DENIED, paramiko.SFTP_FAILURE,
+])
+def test_a_part_that_cannot_be_removed_stops_no_upload(site, board, refusal):  # noqa: F811
+    with site.client() as client:  # noqa: F811
+        left = leave_a_part(client, board)
+        board.before_remove = lambda path: refusal
+        for _ in range(2):
+            assert client.post(PATH + "x", content=FILE).status_code == 200
+        assert board.removals == [left]  # and it is not asked again
+
+
+def test_a_part_is_noted_until_the_board_has_answered(site, board):  # noqa: F811
+    with site.client() as client:  # noqa: F811
+        left = leave_a_part(client, board)
+        board.before_remove = lambda path: board.vanish() or paramiko.SFTP_FAILURE
+        failed(client.post(PATH + "x", content=FILE), 502, "transfer", "Nothing was written to the board")
+        board.before_remove = None
+        assert client.post(PATH + "x", content=FILE).status_code == 200
+        assert board.removals == [left, left]
+        assert board.files() == {"x": FILE}
+
+
+def test_a_board_cannot_make_its_port_refuse_files(site, board):  # noqa: F811
+    """However often it drops the connection: there is one part to remove for each port, and not more."""
+    with site.client() as client:  # noqa: F811
+        for _ in range(30):
+            left = leave_a_part(client, board)
+        for _ in range(30):
+            board.before_remove = lambda path: board.vanish()
+            failed(client.post(PATH + "x", content=FILE), 502, "transfer")
+        board.before_remove = None
+        board.removals.clear()
+        assert client.post(PATH + "x", content=FILE).status_code == 200
+        assert board.removals == [left]
+        assert board.files() == {"x": FILE}
+
+
 def test_a_board_without_the_directory(client, board):  # noqa: F811
     board.uploads.rmdir()
     failed(client.post(PATH + "x", content=FILE), 502, "transfer", "0 bytes", "Nothing of it is left")
@@ -250,7 +323,8 @@ def test_the_times_are_the_readmes():
     for text in (f"Every answer comes within {whole} seconds", f"not ended after {upload.WHOLE_WAIT} seconds",
                  f"silent for {upload.STEP_WAIT} seconds", f"still answers within {upload.REMOVE_WAIT} seconds",
                  f"reads on for at most {app_module.LINGER} seconds",
-                 f"at most {upload.CLOSE_WAIT} second after the answer"):
+                 f"at most {upload.CLOSE_WAIT} second after the answer",
+                 f"may send {upload.MOST_FROM_BOARD / 2**20:g} MiB", f"{upload.MOST_FOR_A_PIECE} bytes more for each"):
         assert text in README, text
 
 

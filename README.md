@@ -201,13 +201,14 @@ A 503 without `fault` means that four uploads are running already: try again in 
   board for the size, and then renames it in one step. Until then a file that had the name before is as it was.
 - **After a failure the part that was sent is removed,** if the board still answers within 5 seconds. The error says
   whether it was, and what is under the real name now. What the board did not remove then, the next upload to the port
-  removes first, so an earlier upload whose renaming got stuck on the board never replaces a later file. Only an end of
-  the service in between (a kill, or a restart) lets such a part stay until the board restarts.
+  removes first, so an earlier upload whose renaming got stuck on the board does not replace a later file. The service
+  forgets such a part when it ends, or when the board refuses to remove it. Then it stays until the board restarts.
 - **A caller that hangs up** ends the upload, as a failure does.
 - **The board is known by its host key.** The gateway logs in with its own ssh key, and only after the board has shown a
   key from `known_hosts`. A key that is not there is never learned.
 - Every answer comes within 51 seconds, before nginx gives up on it (60). Whatever the board does, the port takes the
-  next upload at most 1 second after the answer.
+  next upload at most 1 second after the answer. A board may send 1 MiB in one upload, and 512 bytes more for each piece
+  of the file that it is sent. It confirms one with about 100.
 - The file goes to the board as it arrives. It is never whole in memory, and never on the gateway's disk. nginx in front
   would store it, so it needs `proxy_request_buffering off`, and a `client_max_body_size` of at least `max_bytes`.
 - An error can come before the body has been read. The service reads on for at most 5 seconds and throws that away, so
