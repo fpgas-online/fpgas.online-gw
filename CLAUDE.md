@@ -47,6 +47,10 @@ yet.
   nothing on a board or here is run with it.
 - The steps of an upload run in its one thread, and the event loop has every limit. A new step at the board goes through
   `_Upload._run`. WHOLE_WAIT + REMOVE_WAIT + CLOSE_WAIT stays below the 60 seconds of the caller's nginx.
+- A visitor may be root on a board. `upload._at_board` cuts and cleans what a board says, in the upload's thread; no
+  exception of paramiko's gets past it. `_LimitedSocket` limits how much a board may send. After `_Link.cut` nothing that
+  has arrived is worked off, so the thread ends whatever the board does.
+- What an upload may have left on a board is removed by the next one to that port, before it writes (`Uploads._left`).
 - The body of an upload is asked for part by part, the next when the board has confirmed the last.
 - A port that must end on is noted in `state_dir` before anything is sent, and struck off only when the switch has
   confirmed. No change may open a moment in which a killed service leaves a port off without a note.

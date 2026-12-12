@@ -188,20 +188,26 @@ control character, and at most 200 bytes. It is never given to a shell.
 | 502 | `no-answer` | the board did not answer: it is off, or still starting, or took more than 10 seconds for the login |
 | 502 | `host-key` | the board showed a host key that is not in `known_hosts`, or there is none for it. No login was tried |
 | 502 | `login` | the board refused the gateway's ssh key |
-| 502 | `transfer` | the board let the gateway in, but the file did not get there whole, or the board was silent for 10 seconds |
+| 502 | `transfer` | the board let the gateway in, but the file did not get there whole, or the board was silent for 10 seconds. "No such file" with 0 bytes: the board has no directory `Uploads` |
 | 503 | `not-set-up` | this gateway's configuration has no `uploads` |
 | 504 | `too-long` | it had not ended after 45 seconds |
+
+**The words in `(...)` of an error can be the board's own,** so a visitor's. They are one line of at most 200 characters,
+without control characters, but a web page must still escape them.
 
 A 503 without `fault` means that four uploads are running already: try again in a few seconds.
 
 - **A half file never has the real name.** The service writes to a name of its own, `Uploads/.fpgas-gw-<random>`, asks the
   board for the size, and then renames it in one step. Until then a file that had the name before is as it was.
 - **After a failure the part that was sent is removed,** if the board still answers within 5 seconds. The error says
-  whether it was, and what is under the real name now.
+  whether it was, and what is under the real name now. What the board did not remove then, the next upload to the port
+  removes first, so an earlier upload whose renaming got stuck on the board never replaces a later file. Only an end of
+  the service in between (a kill, or a restart) lets such a part stay until the board restarts.
 - **A caller that hangs up** ends the upload, as a failure does.
 - **The board is known by its host key.** The gateway logs in with its own ssh key, and only after the board has shown a
   key from `known_hosts`. A key that is not there is never learned.
-- Every answer comes within 51 seconds, before nginx gives up on it (60).
+- Every answer comes within 51 seconds, before nginx gives up on it (60). Whatever the board does, the port takes the
+  next upload at most 1 second after the answer.
 - The file goes to the board as it arrives. It is never whole in memory, and never on the gateway's disk. nginx in front
   would store it, so it needs `proxy_request_buffering off`, and a `client_max_body_size` of at least `max_bytes`.
 - An error can come before the body has been read. The service reads on for at most 5 seconds and throws that away, so
@@ -309,7 +315,8 @@ never_switch:
 lease_release: true
 # Sending files to boards. Leave the whole group out at a site that does not: each upload is then a 503.
 uploads:
-  # the private ssh key that the boards' user `pi` accepts: without a passphrase, and closed to the machine's other users
+  # the private ssh key that the boards' user `pi` accepts: without a passphrase, and closed to all but
+  # its owner and group
   key: /etc/fpgas-online/board-key
   # the boards' ssh host keys
   known_hosts: /etc/fpgas-online/boards-known-hosts
@@ -331,8 +338,131 @@ so one line is enough where all boards have the same key. Several keys for one a
 10.21.*.* ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 ```
 
-Hashed names, markers as `@revoked`, names with `!`, and `[address]:port` are errors, because they would not do here what
-they do in OpenSSH.
+Each address must be one that a board can have: `board_network`, a switch from 1 to 19, and a port from 1 to 99. Anything
+else is an error and stops the start, because it would never match: a host name, another network, `10.21.0.0/16`,
+`10.21.1.04`. So are hashed names, markers as `@revoked`, names with `!`, and `[address]:port`. A byte order mark at the
+start of the file is passed over.
+
+A certificate beside the key (`board-key-cert.pub`) is read too, as `ssh` does. If it is broken, the service does not start.
+
+### Setting up uploads for the first time
+
+A board needs two things: the gateway's public key in the file `authorized_keys` of its user `pi`, and the directory
+`Uploads` in the home directory of `pi`. The gateway needs the private key, and the boards' host key.
+
+These steps are for boards that all start from one root file system, on the machine that has it. `/srv/boards/root` is an
+example: put the place of yours there, in each command. In the examples, the service's user is `fpgas-gw`.
+
+**1. Make the gateway's key.**
+
+```bash
+sudo ssh-keygen -t ed25519 -N "" -C fpgas-gw -f /etc/fpgas-online/board-key
+sudo chown fpgas-gw /etc/fpgas-online/board-key
+sudo ls -l /etc/fpgas-online/board-key
+```
+
+`-N ""` means: no passphrase. The last command shows that only the service's user may read the key:
+
+```
+-rw------- 1 fpgas-gw root 399 Dec 12 13:01 /etc/fpgas-online/board-key
+```
+
+**2. Let the key in on the boards, and make the directory.** First look up the number of the user `pi` there:
+
+```bash
+grep ^pi: /srv/boards/root/etc/passwd
+```
+
+```
+pi:x:1000:1000:,,,:/home/pi:/bin/bash
+```
+
+The first number is the user, the second its group. If yours are not 1000, change them in these commands:
+
+```bash
+sudo install -d -o 1000 -g 1000 -m 700 /srv/boards/root/home/pi/.ssh
+sudo install -d -o 1000 -g 1000 /srv/boards/root/home/pi/Uploads
+sudo cat /etc/fpgas-online/board-key.pub | sudo tee -a /srv/boards/root/home/pi/.ssh/authorized_keys
+sudo chown 1000:1000 /srv/boards/root/home/pi/.ssh/authorized_keys
+sudo chmod 600 /srv/boards/root/home/pi/.ssh/authorized_keys
+```
+
+`tee` shows the line that it added:
+
+```
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... fpgas-gw
+```
+
+Restart the boards, so that they have both.
+
+**3. Write down the boards' host key.** `10.21` is the `board_network` of the example: put yours there.
+
+```bash
+echo "10.21.*.* $(cut -d ' ' -f 1,2 /srv/boards/root/etc/ssh/ssh_host_ed25519_key.pub)" |
+    sudo tee /etc/fpgas-online/boards-known-hosts
+```
+
+It shows the line of the file. After the address there must be a kind and a key, as here. If there is nothing, the boards
+have no such host key yet.
+
+```
+10.21.*.* ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+```
+
+**4. Try it without the service,** with a board that is on. This one is on switch 1, port 4:
+
+```bash
+echo "ls -l" | sudo -u fpgas-gw sftp -b - -i /etc/fpgas-online/board-key -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+    -o UserKnownHostsFile=/etc/fpgas-online/boards-known-hosts pi@10.21.1.4
+```
+
+It shows the directory, and asks nothing:
+
+```
+sftp> ls -l
+drwxr-xr-x    ? pi       pi           4096 Dec 12 13:09 Uploads
+```
+
+| It shows instead | What to do |
+|---|---|
+| `Host key verification failed` | step 3: the file has not the key of this board |
+| `Permission denied (publickey...)` | step 2: the board does not know the gateway's key, or has not been restarted |
+| `Connection timed out`, `No route to host` | the board is off, still starting, or not on this port |
+| no `Uploads` | step 2: the directory |
+
+**5. Tell the service.** Add the group `uploads` to its configuration file, as above. Make a token with
+`fpgas-gw token --upload <name>`, put its line into the file, and restart the service. If something in the file is wrong, it
+prints one line that says what, and stops. Then send a file:
+
+```bash
+echo hello > hello.txt
+curl -H "Authorization: Bearer $TOKEN" --data-binary @hello.txt http://127.0.0.1:8090/api/ports/1/4/uploads/hello.txt
+```
+
+```json
+{"switch": 1, "port": 4, "name": "hello.txt", "bytes": 6, "at": "2026-12-12T13:20:41.118204+10:30"}
+```
+
+**Boards that do not share a root file system** each have their own host key. In the place of step 2, do this on each
+board, as its user `pi`. The line in quotes is the content of `/etc/fpgas-online/board-key.pub`:
+
+```bash
+mkdir -p ~/Uploads ~/.ssh
+echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... fpgas-gw" >> ~/.ssh/authorized_keys
+chmod 700 ~/.ssh
+chmod 600 ~/.ssh/authorized_keys
+```
+
+In the place of step 3, ask the board at the gateway, and look at the board itself whether it is its key:
+
+```bash
+ssh-keyscan -t ed25519 10.21.1.4 | sudo tee -a /etc/fpgas-online/boards-known-hosts   # at the gateway
+ssh-keygen -lf /etc/fpgas-online/boards-known-hosts                                   # at the gateway
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub                                      # at the board
+```
+
+The last two must show the same `SHA256:...` for this board. Give `ssh-keyscan` the address, never a name.
 
 ### The switches
 
