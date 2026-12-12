@@ -84,13 +84,14 @@ def test_a_caller_that_hangs_up_in_the_middle(served, board, old, lines):  # noq
     assert board.files() == OLD
 
 
-def test_a_caller_that_hangs_up_when_all_is_sent(served, board, old, lines):  # noqa: F811
+def test_a_caller_that_hangs_up_when_all_is_sent(site, served, board, old, lines):  # noqa: F811
     """The board has all of it, and waits to tell its size; then the caller goes."""
-    end = threading.Event()
-    board.before_write = lambda offset, data: end.wait(10) and None
+    asked, end = threading.Event(), threading.Event()
+    board.before_stat = lambda: asked.set() or end.wait(10)
     with socket.create_connection(("127.0.0.1", served)) as caller:
         caller.sendall(head(1000) + b"x" * 1000)
-        until(lambda: len(board.files()) == 2)
+        assert asked.wait(10)  # so the service has read all of the body, and the board has confirmed it
+    until(lambda: not site.server.server_state.connections)  # the service has seen the caller go
     end.set()
     until(lines)
     assert "bytes=1000 result=hung-up" in lines()[0]

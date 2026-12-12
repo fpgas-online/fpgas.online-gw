@@ -67,6 +67,8 @@ class _Files(paramiko.SFTPServerInterface):
         return handle
 
     def stat(self, path):
+        if self.board.before_stat:
+            self.board.before_stat()
         found = paramiko.SFTPAttributes.from_stat(os.stat(self._path(path)))
         found.st_size += self.board.size_is_off_by
         return found
@@ -77,6 +79,9 @@ class _Files(paramiko.SFTPServerInterface):
         return self._do(os.replace, self._path(old), self._path(new))
 
     def remove(self, path):
+        self.board.removals.append(path)
+        if self.board.before_remove and (answer := self.board.before_remove(path)) is not None:
+            return answer
         return self._do(os.remove, self._path(path))
 
     def _do(self, what, *args):
@@ -97,7 +102,8 @@ class Board:
         self.more_host_keys = []
         self.logins, self.commands, self.paths, self.flags = [], [], [], []
         self.instead = None  # a function of (the sftp server, the kind of a request, its number): whether it did it
-        self.before_write = self.before_rename = None
+        self.before_write = self.before_rename = self.before_stat = self.before_remove = None
+        self.removals = []
         self.size_is_off_by = 0
         self.silent = False
         self.connections = []
