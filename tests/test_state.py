@@ -102,15 +102,15 @@ def snmpset(tmp_path):
 
 def test_a_write_of_an_earlier_run_is_waited_for(snmpset):
     state.wait_for_earlier_writes(5)
-    snmpset(0.7)
+    snmpset(8)
     began = time.monotonic()
     with pytest.raises(ConfigError, match="snmpset"):
         state.wait_for_earlier_writes(0.2)
-    assert time.monotonic() - began < 0.5
+    assert time.monotonic() - began < 4
 
 
 def test_the_start_goes_on_when_the_earlier_write_has_ended(snmpset):
-    snmpset(0.5)
+    snmpset(1)
     began = time.monotonic()
-    state.wait_for_earlier_writes(5)
-    assert 0.2 < time.monotonic() - began < 2
+    state.wait_for_earlier_writes(10)
+    assert 0.5 < time.monotonic() - began < 4

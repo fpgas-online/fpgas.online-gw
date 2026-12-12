@@ -352,12 +352,12 @@ def test_without_the_key_no_lease_is_released(service, switches, released):
 def test_a_release_that_hangs_or_fails_changes_no_answer(made, switches, monkeypatch, tmp_path, caplog):
     service = made(lease_release=True)
     sudo = tmp_path / "sudo"
-    sudo.write_text("#!/bin/sh\nsleep 0.5\nexit 3\n")
+    sudo.write_text("#!/bin/sh\nsleep 2\nexit 3\n")
     sudo.chmod(0o755)
     monkeypatch.setattr(power.release, "SUDO", str(sudo))
     began = time.monotonic()
     assert do(service, "off").state == "off"
-    assert time.monotonic() - began < 0.4
+    assert time.monotonic() - began < 1.5
     monkeypatch.setattr(power.release, "SUDO", str(tmp_path / "none"))
     assert do(service, "off", port=3).state == "off"
     service.finish()

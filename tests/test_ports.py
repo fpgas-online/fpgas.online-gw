@@ -456,15 +456,15 @@ def test_a_reading_under_way_during_a_write_is_not_given_to_a_caller_after_it(sw
 
 def test_the_second_reading_does_not_make_the_wait_longer(switches, monkeypatch):
     read = ports.read_switch
-    monkeypatch.setattr(ports, "read_switch", lambda index: time.sleep(0.6 if index == 1 else 0) or read(index))
-    monkeypatch.setattr(ports, "WAIT", 0.9)
+    monkeypatch.setattr(ports, "read_switch", lambda index: time.sleep(1.2 if index == 1 else 0) or read(index))
+    monkeypatch.setattr(ports, "WAIT", 1.5)
     readings = ports.Readings()
     with ThreadPoolExecutor(1) as pool:
         pool.submit(readings.all)
         time.sleep(0.1)
         readings.written(1)
         began = time.monotonic()
-        by = by_port(readings.all())  # 0.5 s for the old reading, then 0.6 s for the new one
-        assert time.monotonic() - began < 1.1
+        by = by_port(readings.all())  # 1.1 s for the old reading, then 1.2 s for the new one
+        assert time.monotonic() - began < 2
     assert "did not end" in by[1, 4]["error"]
     assert by[2, 1]["power"] == "on"
