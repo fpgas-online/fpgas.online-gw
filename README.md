@@ -6,7 +6,7 @@ The gateway is the machine on the boards' network: it alone reaches the boards a
 from. This service gives a site's web server what it needs from there, so the web server can be another machine, with
 no way into that network and no switch password.
 
-It reads the ports, pings boards, gives their console lines, and switches the power of a port.
+It reads the ports, pings boards, gives their console lines, switches the power of a port, and sends files to boards.
 
 ## Endpoints
 
@@ -158,22 +158,75 @@ by an old list: it may switch on a port that was switched off, or not know of on
 The next start first waits for an `snmpset` that outlived the last run, so that no old `off` comes after its `on`.
 The holds are in memory only: after a restart a port can be switched at once, except one that the service has switched on since.
 
+### `POST /api/ports/<switch>/<port>/uploads/<name>`
+
+Send a file to the board on this port. The body is the file, as it is: no form. It becomes `Uploads/<name>` in the home
+directory of the board's user `pi`, and replaces a file of that name. The token needs the right `upload`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" --data-binary @blink.bit http://127.0.0.1:8090/api/ports/1/4/uploads/blink.bit
+```
+
+The answer comes when the board has all of it:
+
+```json
+{"switch": 1, "port": 4, "name": "blink.bit", "bytes": 102400, "at": "2026-12-12T13:06:02.551930+10:30"}
+```
+
+`<name>` is percent-encoded UTF-8. It is one file name: not empty, no dot at its start, no `/`, no control character, and
+at most 200 bytes. It is never given to a shell.
+
+**What can go wrong.** The error has a second key, `fault`, with one word for the caller's program:
+
+| Status | `fault` | What happened |
+|---|---|---|
+| 400 | `refused` | `<name>` cannot be a file's name, or the body is not as long as its `Content-Length` says |
+| 408 | `body-late` | nothing more of the body arrived for 10 seconds |
+| 409 | `under-way` | the port is being sent another file. One at a time |
+| 413 | `too-large` | the file has more than `max_bytes`. A `Content-Length` that says so is refused before the board is asked |
+| 500 | `gateway` | the port's network interface is missing on the gateway |
+| 502 | `no-answer` | the board did not answer: it is off, or still starting, or took more than 10 seconds for the login |
+| 502 | `host-key` | the board showed a host key that is not in `known_hosts`, or there is none for it. No login was tried |
+| 502 | `login` | the board refused the gateway's ssh key |
+| 502 | `transfer` | the board let the gateway in, but the file did not get there whole, or the board was silent for 10 seconds |
+| 503 | `not-set-up` | this gateway's configuration has no `uploads` |
+| 504 | `too-long` | it had not ended after 45 seconds |
+
+A 503 without `fault` means that four uploads are running already: try again in a few seconds.
+
+- **A half file never has the real name.** The service writes to a name of its own, `Uploads/.fpgas-gw-<random>`, asks the
+  board for the size, and then renames it in one step. Until then a file that had the name before is as it was.
+- **After a failure the part that was sent is removed,** if the board still answers within 5 seconds. The error says
+  whether it was, and what is under the real name now.
+- **A caller that hangs up** ends the upload, as a failure does.
+- **The board is known by its host key.** The gateway logs in with its own ssh key, and only after the board has shown a
+  key from `known_hosts`. A key that is not there is never learned.
+- Every answer comes within 51 seconds, before nginx gives up on it (60).
+- The file goes to the board as it arrives. It is never whole in memory, and never on the gateway's disk. nginx in front
+  would store it, so it needs `proxy_request_buffering off`, and a `client_max_body_size` of at least `max_bytes`.
+- An error can come before the body has been read. The service reads on for at most 5 seconds and throws that away, so
+  that the caller gets the error, and then closes the connection.
+
+`never_switch` is about power only: such a port takes files.
+
 ### Errors
 
 Every error is `{"error": "<reason>"}`.
 
 | Status | Meaning |
 |---|---|
-| 400 | `<switch>`, `<port>` or `lines` is not a whole number in its range, there is no such switch, or the body is wrong |
+| 400 | `<switch>`, `<port>` or `lines` is not a whole number in its range, there is no such switch, or the name of a file or the body is wrong |
 | 401 | no token, or not a valid one |
 | 403 | the port is not one a board can be on: a trunk, an uplink, or outside the switch's access ports |
-| 403 | to switch a port: the token may only read, or the port is in `never_switch` |
+| 403 | the token has not the right `power` or `upload` that the endpoint needs, or the port is in `never_switch` |
 | 404 | no such endpoint |
-| 405 | the endpoint does not take this method: `power` takes only `POST`, the others only `GET` |
-| 408 | `power`: the body had not arrived after 10 seconds. Nothing was sent |
-| 429, 502, 504 | only from `power`: see there |
+| 405 | the endpoint does not take this method: `power` and `uploads` take only `POST`, the others only `GET` |
+| 408 | `power`: the body had not arrived after 10 seconds. Nothing was sent. `uploads`: see there |
+| 409, 413 | only from `uploads`: see there |
+| 429 | only from `power`: see there |
+| 502, 504 | from `power` and `uploads`: see there |
 | 500 | the gateway could not do it: for example, ping could not be run |
-| 503 | the gateway cannot do it now: too many pings, or no switch's reading ended in time. Try again in a few seconds |
+| 503 | the gateway cannot do it now: too many pings or uploads, or no switch's reading ended in time. Try again in a few seconds |
 
 ### The log
 
@@ -182,6 +235,13 @@ the result too: `on`, `off`, `held`, `not-confirmed`, `busy`, `under-way`, `refu
 
 ```
 INFO fpgas_online_gw.app: POST /api/ports/1/4/power 200 token=web action=cycle result=on
+```
+
+For `uploads` it has the file's name, the bytes that the board has confirmed, and the result: `stored`, or the `fault`
+from above, or `busy`, or `hung-up` for a caller that did not wait.
+
+```
+INFO fpgas_online_gw.app: POST /api/ports/1/4/uploads/blink.bit 200 token=web file="blink.bit" bytes=102400 result=stored
 ```
 
 A fault has further lines that say more, such as each write that a switch did not confirm. The service does
@@ -220,7 +280,7 @@ RestartSec=10
   too, and the caller may get a 502.
 - `TimeoutStopSec=240`: a stop finishes what is under way. With a switch that does not answer that can take 197 seconds:
   10 for the request's body, 30 for the switch's other ports, 82 for the cycle, and 75 for the lease release. systemd's
-  own 90 seconds could kill the service in the middle of a cycle.
+  own 90 seconds could kill the service in the middle of a cycle. Uploads end meanwhile: they take at most 51.
 - `Restart=on-failure` starts the service again after a crash, so that a noted port is not off for longer than needed.
   With the other two lines systemd tries every 10 seconds and never gives up, as it would after five quick failures.
 
@@ -229,7 +289,7 @@ may be off until the next start, which finds its note and switches it on.
 
 ### The configuration file
 
-Every key but `lease_release` is needed. An unknown key, or a key given twice, is an error.
+Every key but `lease_release` and `uploads` is needed. An unknown key, or a key given twice, is an error.
 
 ```yaml
 # the TCP port on 127.0.0.1
@@ -247,11 +307,32 @@ never_switch:
   - [1, 12]
 # true: release the port's DHCP leases when a port was switched off. Without this key nothing is called.
 lease_release: true
+# Sending files to boards. Leave the whole group out at a site that does not: each upload is then a 503.
+uploads:
+  # the private ssh key that the boards' user `pi` accepts: without a passphrase, and closed to the machine's other users
+  key: /etc/fpgas-online/board-key
+  # the boards' ssh host keys
+  known_hosts: /etc/fpgas-online/boards-known-hosts
+  # the largest file, in bytes: at most 1073741824 (1 GiB), but what a board cannot take in 45 seconds fails
+  max_bytes: 67108864
 # one for each web server; `fpgas-gw token <name>` makes the line
 tokens:
-  - {name: "web", sha256: "0000000000000000000000000000000000000000000000000000000000000000", rights: [read, power]}
+  - {name: "web", sha256: "0000000000000000000000000000000000000000000000000000000000000000", rights: [read, power, upload]}
   - {name: "status-page", sha256: "1111111111111111111111111111111111111111111111111111111111111111", rights: [read]}
 ```
+
+The files in `uploads` are read once, at the start. If one is missing or wrong, the service does not start. Restart it after
+a change, for example when the boards have new host keys.
+
+A line of `known_hosts` is one of OpenSSH's: addresses, the kind of key, and the key. `*` and `?` may stand in an address,
+so one line is enough where all boards have the same key. Several keys for one address are all accepted.
+
+```
+10.21.*.* ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+```
+
+Hashed names, markers as `@revoked`, names with `!`, and `[address]:port` are errors, because they would not do here what
+they do in OpenSSH.
 
 ### The switches
 
@@ -271,8 +352,8 @@ A site whose switch is not in such a file (the older single-switch setup) cannot
 `fpgas-gw token <name>` prints a new token once, and the line for `tokens`. The token goes to the web server, the line
 into the gateway's file. To take one web server's token back, remove its line. Restart the service after either.
 
-A token has the rights `[read]` or `[read, power]`. Only the second can switch a port: `fpgas-gw token --power <name>`
-prints such a line.
+Every token has the right `read`. `power` is the right to switch ports, and `upload` the right to send files to boards:
+`fpgas-gw token --power --upload <name>` prints a line with both. They stand in this order.
 
 ## Why it is like this
 
@@ -285,6 +366,8 @@ prints such a line.
   a browser. The log has the token's name, never the token.
 - **It fails loudly.** "The switch did not answer" and "the power is off" are different answers.
 - **Switching is a right of its own.** Most callers only look, so their token cannot take a board's power away.
+- **So is sending files.** A token that may switch ports cannot send a file, unless it has that right too.
+- **The gateway has its own ssh key for the boards,** not the password that visitors get. It can be changed alone.
 - **The site decides which ports are its boards.** The gateway knows only which ports can have one, and `never_switch`.
 
 ## The poe package is pinned

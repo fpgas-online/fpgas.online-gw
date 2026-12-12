@@ -46,7 +46,7 @@ def paths(app):
 
 
 def test_everything_else_needs_a_token(app, switches, pinged):  # noqa: F811
-    asked = [p.format(switch=1, port=1) for p in paths(app) if p != "/healthz"]
+    asked = [p.replace(":rest", "").format(switch=1, port=1, name="x") for p in paths(app) if p != "/healthz"]
     assert len(asked) >= 3
     for path in [*asked, "/", "/healthz/", "/openapi.json", "/docs", "/no/such/path"]:
         for headers in ({}, {"Authorization": "Bearer wrong"}):
