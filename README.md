@@ -14,7 +14,7 @@ Every endpoint but `/healthz` needs a token, in the header `Authorization: Beare
 
 ### `GET /healthz`
 
-The service is running. It says nothing about the switches.
+The service is running. It says nothing about the switches. It answers even while every other request is waiting.
 
 ```json
 {"ok": true}
@@ -39,11 +39,18 @@ Every port a board can be on, on every switch.
 | `power_state` | what the port does now: `delivering`, `searching`, `disabled`, `fault` or `other` |
 | `power_watts` | the power it gives now |
 | `link` | `up`, `down`, or `fault` when the switch says neither |
-| `read_at` | when the switch was read, or when it was tried |
+| `read_at` | when the reading of the switch began, or when it was tried. A value may be newer than this, never older |
 | `error` | why a value is missing, else null. A missing value is null, never `off` or `down` |
 
 **Look at `error` of each port.** The answer is 200 even when a switch fails, because the other switches' ports are good.
-A reading is kept for 15 seconds and shared by all callers; a new one takes a few seconds.
+
+A reading takes a few seconds. It is kept for 15 seconds after it ends, and callers that come while it runs get the same
+one. A caller waits at most 20 seconds: after that, a switch whose reading has not ended is an error on its ports. When
+no switch's reading has ended, the answer is 503.
+
+One limit is missing: the SNMP programs wait at most 5 seconds for each answer of a switch, but nothing limits a whole
+reading. A switch that answers very slowly can keep its reading going. No second one is started, callers get the error
+above, and the other switches are not held up.
 
 ### `GET /api/ports/<switch>/<port>/reachable`
 
@@ -52,6 +59,12 @@ Does the computer on this port answer a ping?
 ```json
 {"switch": 1, "port": 4, "reachable": true, "at": "2026-12-12T13:05:20.117302+10:30"}
 ```
+
+`at` is when the ping began. A port has one ping at a time: callers that come while it runs get its answer, and no
+answer is kept after it. At most 8 ports are pinged at once; one more is a 503.
+
+The ping leaves through the port's own network interface, `v<VLAN>` (`v2104` for switch 1, port 4), which the
+`vlan_ports` role of fpgas.online-infra makes. If that interface is missing, the answer is an error, never `false`.
 
 ### `GET /api/ports/<switch>/<port>/console?lines=<number>`
 
@@ -83,12 +96,14 @@ Every error is `{"error": "<reason>"}`.
 | 401 | no token, or not a valid one |
 | 403 | the port is not one a board can be on: a trunk, an uplink, or outside the switch's access ports |
 | 404 | no such endpoint |
+| 405 | the endpoint does not take this method: all take only `GET` |
 | 500 | the gateway could not do it: for example, ping could not be run |
+| 503 | the gateway cannot do it now: too many pings, or no switch's reading ended in time. Try again in a few seconds |
 
 ## Running it
 
-It needs Python 3.11 or later and the programs `ping`, `snmpget` and `snmpbulkwalk` (Debian packages `iputils-ping` and
-`snmp`).
+It needs Python 3.11 or later and the programs `ip`, `ping`, `snmpget` and `snmpbulkwalk` (Debian packages `iproute2`,
+`iputils-ping` and `snmp`). It needs no special rights.
 
 ```bash
 fpgas-gw serve                         # reads /etc/fpgas-online/gw.yaml
@@ -98,17 +113,19 @@ fpgas-gw serve --config other.yaml
 It listens on 127.0.0.1 only, and that is not a setting. nginx gives it TLS and its outside address.
 
 If anything in the configuration is missing or wrong, it prints one line that says what, and stops with status 1.
+That includes a machine with no address in the boards' network, so start it after the network is up.
 
 ### The configuration file
 
-Every key is needed. An unknown key is an error.
+Every key is needed. An unknown key, or a key given twice, is an error.
 
 ```yaml
 # the TCP port on 127.0.0.1
 port: 8090
 # The first two numbers of the boards' addresses, in quotes. The board on switch 1, port 4 has 10.21.1.4.
 board_network: "10.21"
-# where the netconsole receiver stores its files; null when the gateway has no receiver
+# where the netconsole receiver stores its files: a directory that the service's user can read.
+# null when the gateway has no receiver
 netconsole_dir: /var/log/netconsole
 # one for each web server; `fpgas-gw token <name>` makes the line
 tokens:
@@ -143,6 +160,13 @@ into the gateway's file. To take one web server's token back, remove its line. R
   SHA-256 of each, so the file does not give a token away. Only the web server calls the gateway: a token never goes to
   a browser. The log has the token's name, never the token.
 - **It fails loudly.** "The switch did not answer" and "the power is off" are different answers.
+
+## The poe package is pinned
+
+`pyproject.toml` names one commit of [fpgas.online-poe](https://github.com/fpgas-online/fpgas.online-poe). Its version
+number never changes, so an installer cannot tell an old one from a new one, and would keep whatever is there. The pin
+is moved on purpose, in a pull request, never by itself. At the start the service checks that the installed package has
+what it uses, and stops if not.
 
 ## Development
 

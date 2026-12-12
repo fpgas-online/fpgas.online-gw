@@ -13,7 +13,8 @@ It only reads so far. Power, uploads, live events, the terminal and video are no
 - `src/fpgas_online_gw/auth.py`: makes tokens and checks them
 - `src/fpgas_online_gw/app.py`: the endpoints, the token guard around all of them, errors, the request log
 - `src/fpgas_online_gw/ports.py`: the only module that knows switches and addresses; uses the poe package for both
-- `src/fpgas_online_gw/reach.py`: ping
+- `src/fpgas_online_gw/reach.py`: ping, and whether this machine is on the boards' network
+- `src/fpgas_online_gw/shared.py`: one job at a time for each switch or port, shared by the callers that come meanwhile
 - `src/fpgas_online_gw/console.py`: the netconsole receiver's files
 - `tests/`: pytest. Fake switches are given to the poe package's real reader; `ping` is a script
 
@@ -27,6 +28,10 @@ It only reads so far. Power, uploads, live events, the terminal and video are no
 - The service listens on 127.0.0.1 only.
 - A wrong configuration stops the service with one line. A failure is an error with its reason, never "off", "down",
   "not reachable" or an empty console.
+- No request waits without a limit, and none starts work without one: `shared.Shared` for pings and switch readings.
+- A time in an answer is the start of the reading or ping, so no value is older than its time.
+- A ping is bound to the port's interface. The gateway's address would not do: every port's interface has the same one.
+- The poe package is pinned to a commit. Move the pin in a pull request of its own.
 - SNMP is the poe package's (`snmp_switch`). Do not write a second reader here: change that package instead.
 
 ## Conventions
