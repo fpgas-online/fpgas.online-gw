@@ -50,7 +50,8 @@ no switch's reading has ended, the answer is 503.
 
 One limit is missing: the SNMP programs wait at most 5 seconds for each answer of a switch, but nothing limits a whole
 reading. A switch that answers very slowly can keep its reading going. No second one is started, callers get the error
-above, and the other switches are not held up.
+above, and the other switches are not held up. After one caller has waited 20 seconds in vain, the next ones get the
+error at once, until that reading ends.
 
 ### `GET /api/ports/<switch>/<port>/reachable`
 

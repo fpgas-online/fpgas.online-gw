@@ -150,12 +150,14 @@ def _reading(view, number, port):
 class Readings:
     """The switches' readings, shared by all callers. One per process.
 
-    Each switch is read on its own, so a slow one holds up nobody who asks about the others for longer than WAIT. A
-    caller that comes during a reading gets that reading."""
+    Each switch is read on its own. A caller that comes during a reading gets that reading, and waits for it at most
+    WAIT. Once a caller has waited that long in vain, nobody waits for the same reading again: until it ends, its
+    switch is an error at once, so a switch that hangs does not hold every caller, each with a thread, for WAIT."""
 
     def __init__(self):
         self._shared = Shared(MOST_SWITCHES)
         self._kept = {}  # {switch: (when it ended, SwitchView)}
+        self._overdue = {}  # {switch: the Future of the last reading that a caller waited WAIT for in vain}
 
     def _read(self, index):
         # runs for one caller at a time for each switch
@@ -172,7 +174,10 @@ class Readings:
         specs = _specs()
         futures = {spec.index: self._shared.start(spec.index, lambda index=spec.index: self._read(index))
                    for spec in specs}
-        ended, _ = concurrent.futures.wait(futures.values(), timeout=WAIT)
+        concurrent.futures.wait([future for index, future in futures.items() if self._overdue.get(index) is not future],
+                                timeout=WAIT)
+        ended = {future for future in futures.values() if future.done()}
+        self._overdue.update((index, future) for index, future in futures.items() if future not in ended)
         if not ended:
             raise BusyError(f"the switches are being read, and that did not end within {WAIT} seconds")
         readings = []

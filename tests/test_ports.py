@@ -209,11 +209,55 @@ def test_a_switch_whose_reading_hangs_does_not_hide_the_other(switches, hang):
         assert by[2, 1]["power"] == "on"
 
 
+def test_after_one_wait_in_vain_nobody_waits_for_the_same_reading(switches, monkeypatch):
+    read, end = ports.read_switch, threading.Event()
+    reads = []
+
+    def read_switch(index):
+        reads.append(index)
+        if reads.count(1) == 1 and index == 1:
+            end.wait(10)
+        return read(index)
+
+    monkeypatch.setattr(ports, "read_switch", read_switch)
+    monkeypatch.setattr(ports, "WAIT", 0.5)
+    readings = ports.Readings()
+    readings.all()  # waits in vain
+    began = time.monotonic()
+    for _ in range(5):
+        by = by_port(readings.all())
+        assert by[1, 1]["error"] == "switch 1: its reading did not end within 0.5 seconds"
+        assert by[2, 1]["power"] == "on"
+    assert time.monotonic() - began < 1.5  # five waits would be 2.5
+    monkeypatch.setattr(ports, "WAIT", 5)
+    running = readings._overdue[1]
+    end.set()
+    running.result(5)
+    assert by_port(readings.all())[1, 1]["power"] == "on"  # the reading that ended brings the switch back
+    assert reads.count(1) == 1
+    monkeypatch.setattr(ports, "KEEP_READING", 0)
+    monkeypatch.setattr(Switch, "get_hostname", lambda self: time.sleep(0.2))
+    assert by_port(readings.all())[1, 1]["power"] == "on"  # and a later reading is waited for again
+    assert reads.count(1) == 2
+
+
 def test_no_reading_in_time_at_all(switches, hang):
     hang({1, 2})
     began = time.monotonic()
     with pytest.raises(BusyError, match="did not end within 0.3 seconds"):
         ports.Readings().all()
+    assert time.monotonic() - began < 2
+
+
+def test_when_every_switch_hangs_the_next_caller_is_told_at_once(switches, hang, monkeypatch):
+    hang({1, 2})
+    readings = ports.Readings()
+    with pytest.raises(BusyError):
+        readings.all()
+    monkeypatch.setattr(ports, "WAIT", 5)
+    began = time.monotonic()
+    with pytest.raises(BusyError):
+        readings.all()
     assert time.monotonic() - began < 2
 
 
