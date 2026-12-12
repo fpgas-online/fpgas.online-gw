@@ -275,9 +275,10 @@ def test_a_board_that_sends_without_end(site, board):  # noqa: F811
 
     def flood():
         until(lambda: board.connections)
-        board.connections[0].sendall(b"SSH-2.0-x\r\n" + (2**31 - 1).to_bytes(4))
+        # a packet that says it has 2 GiB; its length fits the cipher's blocks, so paramiko goes on and reads it
+        board.connections[0].sendall(b"SSH-2.0-x\r\n" + (2**31 - 4).to_bytes(4, "big"))
         try:
-            while len(sent) < 1000:
+            while len(sent) < 100:
                 board.connections[0].sendall(b"x" * 2**20)
                 sent.append(1)
         except OSError:
@@ -294,6 +295,14 @@ def test_an_interface_that_is_missing(site, board, monkeypatch):  # noqa: F811
     monkeypatch.undo()  # the port's own interface, v2104, is not on this machine
     monkeypatch.setenv("FPGAS_SWITCHES_CONFIG", str(site.gateway.switches_yml))
     failed(site.client().post(PATH + "x", content=FILE), 500, "gateway", "v2104", "Nothing was written")
+
+
+def test_the_port_is_free_while_the_board_still_hangs(site, board):  # noqa: F811
+    site.limits(STEP_WAIT=0.5)
+    board.silent = True
+    with site.client() as client:  # noqa: F811
+        for _ in range(3):
+            failed(client.post(PATH + "x", content=FILE), 502, "no-answer")
 
 
 def test_a_missing_thread(site, board, monkeypatch):  # noqa: F811

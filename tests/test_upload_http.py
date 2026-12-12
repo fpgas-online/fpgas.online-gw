@@ -108,6 +108,7 @@ def test_a_body_that_is_longer_than_it_says(served, board):  # noqa: F811
 def test_a_body_without_an_end(served, board, old, monkeypatch):  # noqa: F811
     monkeypatch.setattr(app_module, "LINGER", 0.5)
     request = head(0).replace(b"Content-Length: 0", b"Transfer-Encoding: chunked")
+    request = request.replace(b"Connection: close\r\n", b"")  # the caller would keep it
     with socket.create_connection(("127.0.0.1", served), timeout=20) as caller:
         caller.sendall(request)
         with pytest.raises(OSError):  # the service hangs up
