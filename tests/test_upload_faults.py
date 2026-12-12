@@ -165,9 +165,8 @@ def test_a_flood_of_small_messages_does_not_keep_the_port(site, board, monkeypat
 
 def test_what_a_board_may_send_grows_with_what_it_confirms(site, board, monkeypatch):  # noqa: F811
     monkeypatch.setattr(upload, "MOST_FROM_BOARD", 10_000)
-    client = site.client()  # noqa: F811
     # each part is a write, and about 100 bytes from the board
-    assert client.post(PATH + "x", content=iter([b"x" * 1000] * 300)).status_code == 200
+    assert Caller(site).send(*[b"x" * 1000] * 300, None) == 200
     assert board.files() == {"x": b"x" * 300_000}
 
 
