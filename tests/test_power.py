@@ -65,9 +65,15 @@ def noted(gateway):
 def switches(noted, monkeypatch):
     fake = Switches(noted)
     monkeypatch.setattr(ports, "open_power", fake.open)
-    for pause in ("OFF_SECONDS", "ON_PAUSE", "AGAIN_PAUSE"):
+    for pause in ("OFF_SECONDS", "ON_PAUSE", "BUSY_PAUSE"):
         monkeypatch.setattr(power, pause, 0.01)
+    monkeypatch.setattr(power, "AGAIN_PAUSE", 1000)  # `again` makes it short
     return fake
+
+
+@pytest.fixture
+def again(monkeypatch):
+    monkeypatch.setattr(power, "AGAIN_PAUSE", 0.01)
 
 
 @pytest.fixture
@@ -205,7 +211,7 @@ def test_a_cycle_whose_on_is_lost_twice_still_ends_on(service, switches, noted, 
 @pytest.mark.parametrize("off", ["off", LOST])
 def test_a_cycle_whose_on_is_lost_three_times(service, switches, noted, off):
     switches.answers = [off, LOST, None, "off"]
-    with pytest.raises(NotConfirmedError, match="may be off.*tried again at once"):
+    with pytest.raises(NotConfirmedError, match="may be off.*keeps trying to switch it on.*tried again at once"):
         do(service, "cycle")
     assert switches.writes == [(1, 4, "off")] + [(1, 4, "on")] * 3
     assert noted() == [[1, 4]]  # a restart would switch it on
@@ -393,7 +399,7 @@ def until(what):
         time.sleep(0.01)
 
 
-def test_a_new_run_switches_on_what_the_last_one_left(gateway, made, switches, noted):
+def test_a_new_run_switches_on_what_the_last_one_left(gateway, made, switches, noted, again):
     leave(gateway, [1, 4], [2, 1])
     switches.answers = [LOST] * 9  # more than one request would try
     service = made()
@@ -413,15 +419,14 @@ def test_an_off_that_came_first_is_not_undone(gateway, made, switches, noted, mo
     switches.answers = [LOST]
     service = made()
     service.recover()
-    until(lambda: switches.writes and (1, 4) not in service._held)
+    until(lambda: switches.writes)
     do(service, "off")
     until(lambda: not service._threads)
     assert switches.on[1, 4] is False
     assert switches.writes == [(1, 4, "on"), (1, 4, "off")]
 
 
-def test_a_stop_does_not_wait_for_a_switch_that_does_not_answer(gateway, made, switches, noted, monkeypatch):
-    monkeypatch.setattr(power, "AGAIN_PAUSE", 30)
+def test_a_stop_does_not_wait_for_a_switch_that_does_not_answer(gateway, made, switches, noted):
     leave(gateway, [1, 4])
     switches.answers = [LOST]
     service = made()
@@ -442,6 +447,7 @@ def test_a_port_left_that_may_not_be_switched_any_more_stops_the_start(gateway, 
 
 def test_the_pauses_are_the_sites(gateway):
     assert (power.ON_TRIES, power.ON_PAUSE, power.OFF_SECONDS) == (3, 1, 0.5)
+    assert (power.AGAIN_PAUSE, power.LOG_AGAIN) == (10, 600)
     assert power.HOLDS == {"off": 10, "on": 60, "cycle": 60}
 
 
