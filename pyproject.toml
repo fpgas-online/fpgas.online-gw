@@ -27,7 +27,7 @@ fpgas-gw = "fpgas_online_gw.cli:main"
 dev = [
     # starlette.testclient needs it
     "httpx2>=2",
-    "pytest>=8",
+    "pytest>=9",
     "ruff>=0.6",
 ]
 
@@ -39,3 +39,7 @@ packages = ["src/fpgas_online_gw"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test that hangs (a broken shared.Shared can leave a caller waiting for ever) ends the run as failed after this many
+# seconds, with every thread's place. Ending only the test would not do: its thread would keep pytest from stopping.
+faulthandler_timeout = 30
+faulthandler_exit_on_timeout = true
