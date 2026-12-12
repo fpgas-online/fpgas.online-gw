@@ -214,7 +214,8 @@ class Power:
             self._release_leases(board, "power-cycle")
         if not on_at:
             raise NotConfirmedError(f"switch {board.switch} port {board.port} may be off: the switch did not confirm "
-                                    f"'on', tried {ON_TRIES} times.{self._goes_on(board)} It can be tried again at once")
+                                    f"'on', tried {ON_TRIES} times.{self._goes_on(board)} It can be tried again at "
+                                    "once")
         if not off_at:
             raise NotConfirmedError(f"switch {board.switch} port {board.port}: the switch did not confirm 'off', so it "
                                     "was not power cycled; it is on. It can be tried again at once")
@@ -256,6 +257,7 @@ class Power:
                 tried, fault = True, ports.without_community(f"{type(exc).__name__}: {exc}")
             pause = AGAIN_PAUSE if tried else BUSY_PAUSE
             if tried and not fault:
+                pause = 0  # nothing is left to do: the next look ends this thread
                 log.warning("switch %s port %s: it is on again", *key)
             elif fault and (logged is None or time.monotonic() - logged >= LOG_AGAIN):
                 logged = time.monotonic()

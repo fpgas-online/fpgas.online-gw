@@ -1,5 +1,6 @@
 """The service goes on switching on a port whose "on" the switch did not confirm."""
 
+import math
 import threading
 import time
 
@@ -40,11 +41,18 @@ def test_it_goes_on_until_the_switch_confirms(service, switches, noted, again, a
 
 
 def test_a_port_that_fails_again_later_is_tried_again(service, switches, noted, again):  # noqa: F811
-    for port in (4, 4):
+    for _ in range(2):
         fail(service, switches)
-        until(lambda: noted() == [])
+        until(lambda: not service._threads)  # so the second needs a new thread
+        assert noted() == []
         service._held.clear()
     assert switches.on[1, 4]
+
+
+def test_a_port_has_one_thread_however_often_it_fails(service, switches):  # noqa: F811
+    for _ in range(3):
+        fail(service, switches)
+    until(lambda: len(service._threads) == 1)
 
 
 def test_an_off_that_nobody_confirmed_is_not_repeated(service, switches, noted, again):  # noqa: F811
@@ -61,16 +69,42 @@ def test_an_off_that_arrives_while_a_retry_is_being_sent(service, switches, note
     fail(service, switches)
     gate = Gate(switches)
     switches.answers = [answer]
-    if not gate.reached.wait(10):
-        pytest.fail("no retry")
+    assert gate.reached.wait(10)
+    held = []
+    switches.before = lambda port, on: held.append(service._held[port].until)
     off = service.start(board(), "off")  # not a HeldError
     gate.open.set()
     assert off.result(10).state == "off"
     until(lambda: not service._threads)
     time.sleep(0.1)
+    assert held == [math.inf]  # the "on" that was confirmed meanwhile has not put its own hold there
     assert switches.writes[-1] == (1, 4, "off")
     assert switches.on[1, 4] is False
     assert noted() == []
+
+
+def test_an_off_that_is_confirmed_just_before_a_retry_is_sent(service, switches, noted, monkeypatch):  # noqa: F811
+    """After the retry has looked whether the port is still noted, and before it has the switch."""
+    fail(service, switches)
+
+    def open_power(of):
+        monkeypatch.setattr(ports, "open_power", switches.open)
+        do(service, "off")
+        return switches.open(of)
+
+    monkeypatch.setattr(ports, "open_power", open_power)
+    service._try_on(board())
+    assert switches.writes[-1] == (1, 4, "off")
+    assert switches.on[1, 4] is False
+
+
+@pytest.mark.parametrize("port, sent", [((1, 4), False), ((1, 3), False), ((2, 1), True)])
+def test_a_request_that_waits_for_the_switch_goes_before(service, switches, port, sent):  # noqa: F811
+    fail(service, switches)
+    before = len(switches.writes)
+    service._held[port] = power._Hold(60, math.inf)  # taken, and its thread does not have the switch yet
+    assert service._try_on(board()) == (sent, None)
+    assert len(switches.writes) == before + sent
 
 
 @pytest.mark.parametrize("action", ["on", "cycle"])
