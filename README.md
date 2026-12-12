@@ -208,13 +208,13 @@ in its memory. Under systemd, the unit needs these:
 ```ini
 [Service]
 KillMode=mixed
-TimeoutStopSec=200
+TimeoutStopSec=240
 Restart=on-failure
 ```
 
 - `KillMode=mixed` lets a cycle that is under way end undisturbed at a stop. With the default, systemd ends its `snmpset`
   too, and the caller may get a 502.
-- `TimeoutStopSec=200`: a stop finishes what is under way. With a switch that does not answer that can take 197 seconds:
+- `TimeoutStopSec=240`: a stop finishes what is under way. With a switch that does not answer that can take 197 seconds:
   10 for the request's body, 30 for the switch's other ports, 82 for the cycle, and 75 for the lease release. systemd's
   own 90 seconds could kill the service in the middle of a cycle.
 - `Restart=on-failure` starts the service again after a crash, so that a noted port is not off for longer than needed.
