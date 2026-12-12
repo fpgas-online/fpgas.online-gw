@@ -11,3 +11,23 @@ class ConfigError(GatewayError):
 
 class BusyError(GatewayError):
     """The gateway cannot do it now; the same request may work in a few seconds."""
+
+
+class RefusedError(GatewayError):
+    """This port is not to be switched, or not with this token."""
+
+
+class HeldError(GatewayError):
+    """The port was switched a moment ago, or is being switched. `wait`: the seconds until it may be again."""
+
+    def __init__(self, message, wait):
+        super().__init__(message)
+        self.wait = wait
+
+
+class NotConfirmedError(GatewayError):
+    """The switch did not confirm what was asked: it may or may not have done it."""
+
+
+class UnderWayError(GatewayError):
+    """What was asked goes on, but nobody waits for it any longer."""

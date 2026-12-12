@@ -21,6 +21,7 @@ from netgear_switch.errors import UnknownModelError
 from snmp_switch.dashboard import PortView, SwitchView, read_switch
 from snmp_switch.poller import board_ports
 from snmp_switch.switches import (
+    COMMUNITY_ENV,
     CONFIG_ENV,
     PoeConfigError,
     configured_specs,
@@ -143,6 +144,14 @@ def open_power(board):
         return open_port(requested_port({"switch": board.switch, "port": board.port}))
     except PoeConfigError as exc:
         raise GatewayError(str(exc)) from None
+
+
+def without_community(text):
+    """`text` for the log, with every SNMP community in the environment blotted out."""
+    secrets = {value for name, value in os.environ.items() if name.startswith(COMMUNITY_ENV) and value}
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[community]")
+    return " ".join(text.split())
 
 
 def _now():
