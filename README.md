@@ -120,7 +120,8 @@ The body holds this one key and nothing else. The answer comes when the switch h
 - **A switch that does not confirm is never a success.** The answer is 200 only when the switch was asked after the
   write and said what was wanted.
 - **A cycle does not leave a port off because one answer was lost.** It tries `on` three times, also when `off` was not
-  confirmed. If all three fail, the 502 says that the port may be off.
+  confirmed. If all three fail, the 502 says at once that the port may be off, and the service goes on trying by itself,
+  as below.
 - **A caller that hangs up stops nothing.** The 502 for a switch that answers nothing takes up to 112 seconds, so give
   the caller, and nginx, more than 120.
 - A switch gets one such request at a time, and the others wait. Different switches do not wait for each other, and
@@ -134,17 +135,22 @@ fpgas.online-infra's. Without the key, or with `false`, nothing is called.
 #### A stop or a kill in the middle
 
 Before a port is sent a `cycle` or an `on`, it is noted in `switch-on.json` in `state_dir`. It is struck off when the
-switch has confirmed `on`, or a later `off`.
+switch has confirmed `on`, or a later `off`. As long as a port is noted and no request is at it, the service tries to
+switch it on every 10 seconds. A request goes before: it is never refused because of such a try, and after a confirmed
+`off` the port is not switched on again. An `off` that the switch did not confirm changes nothing: the service still
+tries to switch a noted port on, and the 502 says so.
+
+The log has the first such try that fails, then at most one line in ten minutes for each port, and one when it is on.
 
 | What happens | How it ends |
 |---|---|
 | the service is stopped (SIGTERM) | it finishes what is under way, gives the answers, and then stops |
-| it is killed, or the machine fails | the next start switches on the ports that are noted, in the background, and tries every 10 seconds until the switch confirms it |
-| all three `on` of a cycle failed, and nobody tried again | the port stays noted: the next start switches it on |
+| it is stopped while it tries to switch a port on again | it stops trying; the port stays noted, and the next start goes on |
+| it is killed, or the machine fails | the next start goes on with the ports that are noted, at once and in the background |
 | an `off` is killed | it is not repeated: the port is on or off |
 
 The next start first waits for an `snmpset` that outlived the last run, so that no old `off` comes after its `on`.
-The holds are in memory only: after a restart a port can be switched at once, except one that the start switched on.
+The holds are in memory only: after a restart a port can be switched at once, except one that the service has switched on since.
 
 ### Errors
 

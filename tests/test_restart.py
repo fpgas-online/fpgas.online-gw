@@ -207,6 +207,25 @@ def test_a_kill_in_the_middle_of_an_on(site):
     assert site.power() == "on"
 
 
+def test_a_cycle_whose_on_fails_is_ended_by_the_running_service(site):
+    site.start()
+    site.ask("cycle").close()
+    site.until(lambda: site.writes() == ["4 2"])
+    program = site.directory / "snmpset"
+    whole = program.read_text()
+    broken = site.directory / "broken"
+    broken.write_text("#!/bin/sh\necho 'Timeout: No Response' >&2\nexit 1\n")
+    broken.chmod(0o755)
+    broken.replace(program)
+    site.until(lambda: "502 token=web action=cycle result=not-confirmed" in site.output.read_text())
+    assert (site.power(), site.noted()) == ("off", [[1, 4]])
+    broken.write_text(whole)
+    broken.chmod(0o755)
+    broken.replace(program)
+    site.until(lambda: site.noted() == [])  # the pause is 10 seconds
+    assert site.power() == "on"
+
+
 def test_the_service_answers_while_it_switches_on_what_was_left(site):
     (site.gateway.state / state.NAME).write_text('{"switch_on": [[1, 4]]}')
     site.slow(1)
