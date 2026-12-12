@@ -363,3 +363,98 @@ def test_a_release_that_hangs_or_fails_changes_no_answer(made, switches, monkeyp
     service.finish()
     assert "switch 1 port 4: the lease release ended with status 3" in caplog.text
     assert "switch 1 port 3: the lease release did not start" in caplog.text
+
+
+def test_the_stop_waits_for_the_cycles_under_way_and_takes_no_new_one(service, switches):
+    reached, end = threading.Event(), threading.Event()
+    switches.before = lambda port, on: reached.set() or end.wait(10)
+    cycle = service.start(board(), "cycle")
+    assert reached.wait(10)
+    with ThreadPoolExecutor(1) as pool:
+        stopped = pool.submit(service.finish)
+        time.sleep(0.2)
+        assert not stopped.done()
+        with pytest.raises(BusyError, match="stopping.*nothing was sent"):
+            service.start(board(port=3), "on")
+        end.set()
+        stopped.result(10)
+    assert cycle.done()
+    assert switches.writes == [(1, 4, "off"), (1, 4, "on")]
+
+
+def leave(gateway, *left):
+    (gateway.state / state.NAME).write_text(json.dumps({"switch_on": left}))
+
+
+def until(what):
+    deadline = time.monotonic() + 10
+    while not what():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_a_new_run_switches_on_what_the_last_one_left(gateway, made, switches, noted):
+    leave(gateway, [1, 4], [2, 1])
+    switches.answers = [LOST] * 9  # more than one request would try
+    service = made()
+    assert switches.writes == []
+    service.recover()
+    until(lambda: noted() == [])
+    assert (switches.on[1, 4], switches.on[2, 1]) == (True, True)
+    assert {w[2] for w in switches.writes} == {"on"}
+    until(lambda: not service._threads)
+    with pytest.raises(HeldError):
+        do(service, "off")  # it has just been switched on
+
+
+def test_an_off_that_came_first_is_not_undone(gateway, made, switches, noted, monkeypatch):
+    monkeypatch.setattr(power, "AGAIN_PAUSE", 0.3)
+    leave(gateway, [1, 4])
+    switches.answers = [LOST]
+    service = made()
+    service.recover()
+    until(lambda: switches.writes and (1, 4) not in service._held)
+    do(service, "off")
+    until(lambda: not service._threads)
+    assert switches.on[1, 4] is False
+    assert switches.writes == [(1, 4, "on"), (1, 4, "off")]
+
+
+def test_a_stop_does_not_wait_for_a_switch_that_does_not_answer(gateway, made, switches, noted, monkeypatch):
+    monkeypatch.setattr(power, "AGAIN_PAUSE", 30)
+    leave(gateway, [1, 4])
+    switches.answers = [LOST]
+    service = made()
+    service.recover()
+    until(lambda: switches.writes)
+    began = time.monotonic()
+    service.finish()
+    assert time.monotonic() - began < 5
+    assert noted() == [[1, 4]]
+
+
+@pytest.mark.parametrize("left, settings", [([1, 5], {}), ([3, 1], {}), ([1, 4], {"never_switch": [[1, 4]]})])
+def test_a_port_left_that_may_not_be_switched_any_more_stops_the_start(gateway, made, left, settings):
+    leave(gateway, left)
+    with pytest.raises(ConfigError, match=f"switch {left[0]} port {left[1]}.*switch-on.json"):
+        made(**settings)
+
+
+def test_the_pauses_are_the_sites(gateway):
+    assert (power.ON_TRIES, power.ON_PAUSE, power.OFF_SECONDS) == (3, 1, 0.5)
+    assert power.HOLDS == {"off": 10, "on": 60, "cycle": 60}
+
+
+def test_a_fault_of_our_own_gives_the_port_back(service, monkeypatch, caplog):
+    caplog.set_level(logging.ERROR)
+
+    def broken(board):
+        raise GatewayError("the switches file is gone")
+    monkeypatch.setattr(ports, "open_power", broken)
+    for _ in range(2):
+        with pytest.raises(GatewayError, match="is gone"):
+            do(service, "cycle")
+
+
+def test_the_community_is_in_the_test(gateway):
+    assert os.environ["FPGAS_SWITCH_COMMUNITY_1"] in str(LOST)
