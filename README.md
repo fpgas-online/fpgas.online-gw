@@ -173,8 +173,8 @@ The answer comes when the board has all of it:
 {"switch": 1, "port": 4, "name": "blink.bit", "bytes": 102400, "at": "2026-12-12T13:06:02.551930+10:30"}
 ```
 
-`<name>` is percent-encoded UTF-8. It is one file name: not empty, no dot at its start, no `/`, no control character, and
-at most 200 bytes. It is never given to a shell.
+`<name>` is percent-encoded UTF-8, and no `?` follows it. It is one file name: not empty, no dot at its start, no `/`, no
+control character, and at most 200 bytes. It is never given to a shell.
 
 **What can go wrong.** The error has a second key, `fault`, with one word for the caller's program:
 

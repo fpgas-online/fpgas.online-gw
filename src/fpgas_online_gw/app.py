@@ -316,6 +316,8 @@ def create_app(config):
         with _result_noted(notes):
             if request.scope[TOKEN] not in config.upload_tokens:
                 raise RefusedError("this token may not send a file to a board: it needs the right 'upload'")
+            if request.scope["query_string"]:  # else a name that was not encoded would be cut at its '?'
+                raise UploadError(400, "refused", "there is no '?' in this address; in a file's name it is %3F")
             upload.check_name(name)
             notes["file"] = json.dumps(name)  # ASCII, in quotes: nothing in it can look like another part of the line
             board = ports.board_port(switch, port, config.board_network)

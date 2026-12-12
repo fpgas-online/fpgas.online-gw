@@ -126,7 +126,8 @@ def test_nothing_is_written_to_this_machine(client, board, tmp_path):
 @pytest.mark.parametrize("sent, name", [
     ("a%20b%26c.bit", "a b&c.bit"), ("%24%28touch%20x%29%3Brm%20-rf%20.", "$(touch x);rm -rf ."),
     ("-rf", "-rf"), ("%27%22%60", "'\"`"), ("a%5C..%5Cx", "a\\..\\x"), ("a..", "a.."), ("gr%C3%BCn.bit", "grün.bit"),
-    ("a%22%20result%3Dstored", 'a" result=stored'), ("%C3%BC" * 100, "ü" * 100), ("x" * 200, "x" * 200),
+    ("a%3Fb", "a?b"), ("a%22%20result%3Dstored", 'a" result=stored'), ("%C3%BC" * 100, "ü" * 100),
+    ("x" * 200, "x" * 200),
 ])
 def test_names_that_are_names(client, board, lines, sent, name):
     answer = client.post(PATH + sent, content=b"x")
@@ -151,6 +152,11 @@ def test_names_of_every_bad_kind(client, board, lines, sent, why):
     failed(answer, 400, "refused", why)
     assert board.connections == []
     assert lines() == [f"POST {PATH}{sent} 400 token=web file=- bytes=0 result=refused"]
+
+
+def test_a_question_mark_that_is_not_encoded(client, board):
+    failed(client.post(PATH + "a?b.bit", content=FILE), 400, "refused", "%3F")
+    assert board.connections == []
 
 
 def test_who_may(site, board, lines):
