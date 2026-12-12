@@ -215,7 +215,9 @@ def test_an_unforeseen_fault_is_json_too_and_does_not_tell_its_text(app, monkeyp
     assert "inner text" not in answer.text
 
 
-@pytest.mark.parametrize("method, path", [("HEAD", "/healthz"), ("POST", "/healthz"), ("POST", "/api/ports")])
+@pytest.mark.parametrize("method, path", [("HEAD", "/healthz"), ("POST", "/healthz"), ("POST", "/api/ports"),
+                                          ("POST", "/api/ports/1/4/console"), ("GET", "/api/ports/1/4/power"),
+                                          ("PUT", "/api/ports/1/4/power")])
 def test_another_method_is_405(client, method, path):
     assert client.request(method, path).status_code == 405
 
@@ -226,10 +228,6 @@ def test_an_empty_token_never_opens_it(gateway):
     for header in ("Bearer", "Bearer "):
         client = TestClient(create_app(config), headers={"Authorization": header})
         assert client.get("/api/ports/1/4/console").status_code == 401
-
-
-def test_nothing_is_written(app):
-    assert {m for route in app.routes for m in route.methods} <= {"GET", "HEAD"}
 
 
 def test_the_readings_are_kept_between_requests(client, switches):  # noqa: F811

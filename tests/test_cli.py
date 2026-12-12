@@ -65,7 +65,7 @@ def test_a_missing_community_stops(gateway, started, capsys, monkeypatch):
     assert "FPGAS_SWITCH_COMMUNITY_1" in stopped_with(capsys, gateway, started)
 
 
-@pytest.mark.parametrize("program", ["ip", "ping", "snmpget", "snmpbulkwalk"])
+@pytest.mark.parametrize("program", ["ip", "ping", "snmpget", "snmpbulkwalk", "snmpset"])
 def test_a_missing_program_stops(gateway, started, capsys, monkeypatch, program):
     monkeypatch.setattr(cli.shutil, "which", lambda p: None if p == program else p)
     assert program in stopped_with(capsys, gateway, started)
@@ -76,6 +76,37 @@ def test_a_machine_that_is_not_on_the_boards_network_stops(gateway, started, cap
         raise ConfigError(f"no address in {network}")
     monkeypatch.setattr(cli.reach, "check_network", elsewhere)
     assert "no address in 10.21" in stopped_with(capsys, gateway, started)
+
+
+def test_a_port_never_to_switch_that_is_a_trunk_stops(gateway, started, capsys):
+    gateway.write(never_switch=[[1, 5]])
+    assert "'never_switch': switch 1 port 5" in stopped_with(capsys, gateway, started)
+
+
+def test_a_lease_release_without_its_script_stops(gateway, started, capsys, monkeypatch, tmp_path):
+    gateway.write(lease_release=True)
+    monkeypatch.setattr(cli.release, "SUDO", str(gateway.gw_yaml))
+    monkeypatch.setattr(cli.release, "SCRIPT", str(tmp_path / "fpgas-release-port-lease"))
+    assert "fpgas-release-port-lease" in stopped_with(capsys, gateway, started)
+    (tmp_path / "fpgas-release-port-lease").touch()
+    assert cli.main(["serve", "--config", str(gateway.gw_yaml)]) == 0
+
+
+def test_a_broken_state_file_stops(gateway, started, capsys):
+    (gateway.state / cli.state.NAME).write_text("{")
+    assert "see that every board has its power" in stopped_with(capsys, gateway, started)
+
+
+def test_a_second_service_stops(gateway, started, capsys):
+    with cli.state.only_one(gateway.state):
+        assert "another fpgas-gw" in stopped_with(capsys, gateway, started)
+
+
+def test_a_write_of_an_earlier_run_is_waited_for_before_the_start(gateway, started, monkeypatch):
+    monkeypatch.setattr(cli.state, "wait_for_earlier_writes", lambda: started.append("waited"))
+    assert cli.main(["serve", "--config", str(gateway.gw_yaml)]) == 0
+    assert started[0] == "waited"
+    assert len(started) == 2
 
 
 def test_a_poe_package_that_does_not_fit_stops(gateway, started, capsys, monkeypatch):
@@ -150,4 +181,5 @@ def test_the_readmes_configuration_file_is_one_the_service_takes(tmp_path):
 
 def test_the_readme_names_every_endpoint(gateway):
     for route in create_app(load_config(gateway.gw_yaml)).routes:
-        assert f"GET {route.path}".replace("{", "<").replace("}", ">") in README
+        method, = route.methods - {"HEAD"}
+        assert f"### `{method} {route.path}".replace("{", "<").replace("}", ">") in README

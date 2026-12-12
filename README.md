@@ -6,7 +6,7 @@ The gateway is the machine on the boards' network: it alone reaches the boards a
 from. This service gives a site's web server what it needs from there, so the web server can be another machine, with
 no way into that network and no switch password.
 
-This version only reads. It cannot switch or change anything.
+It reads the ports, pings boards, gives their console lines, and switches the power of a port.
 
 ## Endpoints
 
@@ -45,13 +45,14 @@ Every port a board can be on, on every switch.
 **Look at `error` of each port.** The answer is 200 even when a switch fails, because the other switches' ports are good.
 
 A reading takes a few seconds. It is kept for 15 seconds after it ends, and callers that come while it runs get the same
-one. A caller waits at most 20 seconds: after that, a switch whose reading has not ended is an error on its ports. When
-no switch's reading has ended, the answer is 503.
+one. Once a port of a switch has been switched, no reading of that switch from before is given any more: the next caller
+waits for a new one. A caller waits at most 20 seconds in all: after that, a switch whose reading has not ended is an
+error on its ports. When no switch's reading has ended, the answer is 503.
 
 One limit is missing: the SNMP programs wait at most 5 seconds for each answer of a switch, but nothing limits a whole
-reading. A switch that answers very slowly can keep its reading going. No second one is started, callers get the error
-above, and the other switches are not held up. After one caller has waited 20 seconds in vain, the next ones get the
-error at once, until that reading ends.
+reading. A switch that answers very slowly can keep its reading going. No second one is started. A switch that hangs
+delays an answer by at most 20 seconds and is then an error on its own ports only. After one caller has waited 20
+seconds in vain, the next ones get the error at once, until that reading ends.
 
 ### `GET /api/ports/<switch>/<port>/reachable`
 
@@ -87,24 +88,96 @@ Lines that are there but cannot be read are an error (500). The lines may be of 
 before: compare `received` with the time the present one started. At most the last 1 MiB is read, so there can be
 fewer lines than asked for, with `older` true.
 
+### `POST /api/ports/<switch>/<port>/power`
+
+Switch the port `on` or `off`, or `cycle` it: off, half a second, and on again. The token needs the right `power`.
+
+```json
+{"action": "cycle"}
+```
+
+The body holds this one key and nothing else. The answer comes when the switch has confirmed it, after a few seconds:
+
+```json
+{"switch": 1, "port": 4, "action": "cycle", "state": "on", "at": "2026-12-12T13:05:31.402113+10:30", "next_in": 60}
+```
+
+| Key | Meaning |
+|---|---|
+| `state` | `on` or `off`: what the switch said when it was asked after the write |
+| `at` | when the switch had said so. A reading of `/api/ports` shows the change when its `read_at` is later |
+| `next_in` | the seconds until the port may be switched again: 10 after `off`, 60 after `on` and `cycle` |
+
+**What can go wrong**
+
+| Status | What happened | Is the port held? |
+|---|---|---|
+| 429 | The port was switched a moment ago, or is being switched. Nothing was sent. `Retry-After` has the seconds to wait | as before |
+| 502 | The switch did not confirm it. The reason says what is known | no: try again at once |
+| 503 | The switch was busy with its other ports for 30 seconds, or the service is stopping. Nothing was sent | no |
+| 504 | The switch has not ended it after 120 seconds. It goes on, and how it ends is not known | yes, until it ends |
+
+- **A switch that does not confirm is never a success.** The answer is 200 only when the switch was asked after the
+  write and said what was wanted.
+- **A cycle does not leave a port off because one answer was lost.** It tries `on` three times, also when `off` was not
+  confirmed. If all three fail, the 502 says that the port may be off.
+- **A caller that hangs up stops nothing.** The 502 for a switch that answers nothing takes up to 112 seconds, so give
+  the caller, and nginx, more than 120.
+- A switch gets one such request at a time, and the others wait. Different switches do not wait for each other, and
+  readings go on meanwhile.
+
+With `lease_release: true`, a confirmed `off` (a cycle's too) is followed by
+`sudo -n /usr/local/sbin/fpgas-release-port-lease v<VLAN> --cause <power-off or power-cycle>`, in the background, so the
+board takes its address afresh. Its failure is logged and changes no answer. The script and its sudo rule are
+fpgas.online-infra's. Without the key, or with `false`, nothing is called.
+
+#### A stop or a kill in the middle
+
+Before a port is sent a `cycle` or an `on`, it is noted in `switch-on.json` in `state_dir`. It is struck off when the
+switch has confirmed `on`, or a later `off`.
+
+| What happens | How it ends |
+|---|---|
+| the service is stopped (SIGTERM) | it finishes what is under way, gives the answers, and then stops |
+| it is killed, or the machine fails | the next start switches on the ports that are noted, in the background, and tries every 10 seconds until the switch confirms it |
+| all three `on` of a cycle failed, and nobody tried again | the port stays noted: the next start switches it on |
+| an `off` is killed | it is not repeated: the port is on or off |
+
+The next start first waits for an `snmpset` that outlived the last run, so that no old `off` comes after its `on`.
+The holds are in memory only: after a restart a port can be switched at once, except one that the start switched on.
+
 ### Errors
 
 Every error is `{"error": "<reason>"}`.
 
 | Status | Meaning |
 |---|---|
-| 400 | `<switch>`, `<port>` or `lines` is not a whole number in its range, or there is no such switch |
+| 400 | `<switch>`, `<port>` or `lines` is not a whole number in its range, there is no such switch, or the body is wrong |
 | 401 | no token, or not a valid one |
 | 403 | the port is not one a board can be on: a trunk, an uplink, or outside the switch's access ports |
+| 403 | to switch a port: the token may only read, or the port is in `never_switch` |
 | 404 | no such endpoint |
-| 405 | the endpoint does not take this method: all take only `GET` |
+| 405 | the endpoint does not take this method: `power` takes only `POST`, the others only `GET` |
+| 429, 502, 504 | only from `power`: see there |
 | 500 | the gateway could not do it: for example, ping could not be run |
 | 503 | the gateway cannot do it now: too many pings, or no switch's reading ended in time. Try again in a few seconds |
 
+### The log
+
+One line for each request: method, path, status and the token's name, never the token. For `power` it has the action and
+the result too: `on`, `off`, `held`, `not-confirmed`, `busy`, `under-way`, `refused`, `error` or `fault`.
+
+```
+INFO fpgas_online_gw.app: POST /api/ports/1/4/power 200 token=web action=cycle result=on
+```
+
+A fault has further lines that say more, such as each write that a switch did not confirm. The service does
+not know the visitor behind a request: the site logs that itself.
+
 ## Running it
 
-It needs Python 3.11 or later and the programs `ip`, `ping`, `snmpget` and `snmpbulkwalk` (Debian packages `iproute2`,
-`iputils-ping` and `snmp`). It needs no special rights.
+It needs Python 3.11 or later and the programs `ip`, `ping`, `snmpget`, `snmpbulkwalk` and `snmpset` (Debian packages
+`iproute2`, `iputils-ping` and `snmp`). It needs no special rights, only the sudo rule for `lease_release` if that is on.
 
 ```bash
 fpgas-gw serve                         # reads /etc/fpgas-online/gw.yaml
@@ -115,6 +188,10 @@ It listens on 127.0.0.1 only, and that is not a setting. nginx gives it TLS and 
 
 If anything in the configuration is missing or wrong, it prints one line that says what, and stops with status 1.
 That includes a machine with no address in the boards' network, so start it after the network is up.
+
+Only one service can run with a `state_dir`, and only it may switch the ports: the holds and the order of the writes are
+in its memory. Under systemd, `KillMode=mixed` lets a cycle that is under way end undisturbed at a stop. With the
+default, systemd ends its `snmpset` too: the port still ends on, but the caller may get a 502.
 
 ### The configuration file
 
@@ -150,7 +227,7 @@ These are environment variables, the ones the
 | Variable | Meaning |
 |---|---|
 | `FPGAS_SWITCHES_CONFIG` | the switches file, `/etc/fpgas/switches.yml` |
-| `FPGAS_SWITCH_COMMUNITY_<index>` | the SNMP community of switch `<index>` |
+| `FPGAS_SWITCH_COMMUNITY_<index>` | the SNMP community of switch `<index>`; it must be one that may write |
 | `FPGAS_SWITCH_COMMUNITY` | the community of every switch without its own |
 
 A site whose switch is not in such a file (the older single-switch setup) cannot use this service.
@@ -173,6 +250,8 @@ prints such a line.
   SHA-256 of each, so the file does not give a token away. Only the web server calls the gateway: a token never goes to
   a browser. The log has the token's name, never the token.
 - **It fails loudly.** "The switch did not answer" and "the power is off" are different answers.
+- **Switching is a right of its own.** Most callers only look, so their token cannot take a board's power away.
+- **The site decides which ports are its boards.** The gateway knows only which ports can have one, and `never_switch`.
 
 ## The poe package is pinned
 
