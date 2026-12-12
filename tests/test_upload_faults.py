@@ -269,6 +269,25 @@ def test_a_part_is_noted_until_the_board_has_answered(site, board):  # noqa: F81
         assert board.files() == {"x": FILE}
 
 
+def test_a_part_is_noted_when_the_connection_closed_before_its_removal(site, board, monkeypatch):  # noqa: F811
+    settle = upload._Link.settle
+
+    def closed_settle(link, name):
+        board.vanish()
+        while not link._sftp.get_channel().closed:
+            time.sleep(0.01)
+        settle(link, name)
+
+    with site.client() as client:  # noqa: F811
+        left = leave_a_part(client, board)
+        with monkeypatch.context() as patch:
+            patch.setattr(upload._Link, "settle", closed_settle)
+            failed(client.post(PATH + "x", content=FILE), 502, "transfer", "Nothing was written to the board")
+        assert board.removals == []
+        assert client.post(PATH + "x", content=FILE).status_code == 200
+        assert board.removals == [left]
+
+
 def test_a_board_cannot_make_its_port_refuse_files(site, board):  # noqa: F811
     """However often it drops the connection: there is one part to remove for each port, and not more."""
     with site.client() as client:  # noqa: F811
