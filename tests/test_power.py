@@ -220,9 +220,9 @@ def test_a_cycle_whose_on_is_lost_three_times(service, switches, noted, off):
 
 
 @pytest.mark.parametrize("off", [LOST, None, "on"])
-def test_a_cycle_whose_off_is_not_confirmed_is_no_cycle_and_ends_on(service, switches, noted, off):
+def test_a_cycle_whose_off_is_not_confirmed_is_not_reported_as_done_and_ends_on(service, switches, noted, off):
     switches.answers = [off, LOST]
-    with pytest.raises(NotConfirmedError, match="'off', so it was not power cycled; it is on") as caught:
+    with pytest.raises(NotConfirmedError, match="so it is not known whether it was power cycled. It is on") as caught:
         do(service, "cycle")
     assert "may be off" not in str(caught.value)
     assert switches.writes == [(1, 4, "off"), (1, 4, "on"), (1, 4, "on")]

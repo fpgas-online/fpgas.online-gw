@@ -194,6 +194,8 @@ class Power:
         """What an answer says of a port that is still noted."""
         if (board.switch, board.port) not in self._to_switch_on:
             return ""
+        if self._stopping.is_set():
+            return "" if self._to_switch_on.outdated else " The next start of the service switches it on."
         if self._to_switch_on.outdated:  # the next run may not know of it
             return " The service keeps trying to switch it on."
         return " The service keeps trying to switch it on, after a restart too."
@@ -256,7 +258,7 @@ class Power:
                                     "once")
         if not off_at:
             raise NotConfirmedError(f"switch {board.switch} port {board.port}: the switch did not confirm 'off', so it "
-                                    "was not power cycled; it is on. It can be tried again at once")
+                                    "is not known whether it was power cycled. It is on. It can be tried again at once")
         return Done("on", on_at, HOLDS["cycle"])
 
     def _release_leases(self, board, cause):

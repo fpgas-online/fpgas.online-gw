@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from fpgas_online_gw import ports, power, state
+from fpgas_online_gw import app, ports, power, state
 from fpgas_online_gw.errors import GatewayError, NotConfirmedError
 from tests.test_power import LOST, again, board, do, made, noted, service, switches, until  # noqa: F401 (fixtures)
 from tests.test_state import full  # noqa: F401 (fixture)
@@ -32,6 +32,9 @@ def test_the_file_is_written_in_the_background_until_that_succeeds(  # noqa: F81
     switches.before = lambda port, on: full(True)
     do(service, "on")
     assert noted() == [[1, 4]]
+    real, calls = service._to_switch_on.store_again, []
+    monkeypatch.setattr(service._to_switch_on, "store_again", lambda: (calls.append(1), real()))
+    until(lambda: len(calls) >= 3)  # not given up after the first one that fails
     full(False)
     until(lambda: noted() == [] and not service._threads)
     full(True)
@@ -40,6 +43,37 @@ def test_the_file_is_written_in_the_background_until_that_succeeds(  # noqa: F81
     full(False)
     until(lambda: not service._threads)
     assert not service._to_switch_on.outdated
+
+
+def test_an_on_that_could_not_be_noted_is_noted_as_soon_as_the_file_can_be_written(  # noqa: F811
+        service, switches, noted, full, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(power, "STORE_PAUSE", 0.01)
+    full(True)
+    switches.answers = [LOST]
+    with pytest.raises(NotConfirmedError):
+        do(service, "on")
+    assert noted() == []
+    full(False)
+    until(lambda: noted() == [[1, 4]])
+
+
+def test_an_answer_during_a_stop_promises_only_what_the_next_start_does(service, switches, full):  # noqa: F811
+    def stopping(port, on):
+        service._stopping.set()
+
+    def stopping_with_an_old_file(port, on):
+        service._stopping.set()
+        full(True)
+        service._to_switch_on.add((2, 1), needed=False)
+
+    next_start = " The next start of the service switches it on."
+    for before, promise in (stopping, next_start), (stopping_with_an_old_file, ""):
+        service._stopping.clear()
+        service._held.clear()
+        switches.before, switches.answers = before, ["off", LOST, LOST, LOST]
+        with pytest.raises(NotConfirmedError) as caught:
+            do(service, "cycle")
+        assert str(caught.value).endswith(f"tried 3 times.{promise} It can be tried again at once")
 
 
 def test_the_stop_writes_the_file_once_more(service, switches, noted, full, caplog):  # noqa: F811
@@ -114,4 +148,4 @@ def test_a_switchs_control_characters_do_not_reach_the_log(service, switches, ca
 
 
 def test_the_limits_for_the_file():
-    assert (power.STORE_PAUSE, state.LOG_AGAIN) == (10, 600)
+    assert (power.STORE_PAUSE, state.LOG_AGAIN, app.BODY_WAIT) == (10, 600, 10)

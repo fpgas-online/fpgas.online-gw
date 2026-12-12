@@ -206,10 +206,14 @@ Only one service can run with a `state_dir`, and only it may switch the ports: t
 in its memory. Under systemd, the unit needs these:
 
 ```ini
+[Unit]
+StartLimitIntervalSec=0
+
 [Service]
 KillMode=mixed
 TimeoutStopSec=240
 Restart=on-failure
+RestartSec=10
 ```
 
 - `KillMode=mixed` lets a cycle that is under way end undisturbed at a stop. With the default, systemd ends its `snmpset`
@@ -218,6 +222,7 @@ Restart=on-failure
   10 for the request's body, 30 for the switch's other ports, 82 for the cycle, and 75 for the lease release. systemd's
   own 90 seconds could kill the service in the middle of a cycle.
 - `Restart=on-failure` starts the service again after a crash, so that a noted port is not off for longer than needed.
+  With the other two lines systemd tries every 10 seconds and never gives up, as it would after five quick failures.
 
 An SNMP program that never ends would hold a stop for ever, so systemd's limit ends it. If that was in a cycle, the port
 may be off until the next start, which finds its note and switches it on.
