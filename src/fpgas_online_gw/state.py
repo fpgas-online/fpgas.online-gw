@@ -14,6 +14,7 @@ from fpgas_online_gw.errors import ConfigError, GatewayError
 log = logging.getLogger(__name__)
 
 NAME = "switch-on.json"
+LOG_AGAIN = 600  # the least seconds between two log lines for a file that cannot be written
 
 # The most seconds an snmpset of an earlier run can still be running: net-snmp waits 10 seconds for an answer, twice.
 EARLIER_WRITE = 30
@@ -25,7 +26,8 @@ def _is_port(pair):
 
 class ToSwitchOn:
     """The ports, as (switch, port), that must end switched on and that the switch has not confirmed so. Each change is
-    in the file before the call ends: a service that is killed leaves the list to the next one."""
+    in the file before the call ends: a service that is killed leaves the list to the next one. What counts is the list
+    in memory. When the file cannot be written it is `outdated`, until a later write succeeds (store_again)."""
 
     def __init__(self, directory):
         self._path = directory / NAME
@@ -43,6 +45,8 @@ class ToSwitchOn:
             raise ConfigError(f"{self._path}: not a file of this service. It lists the ports that may have been left "
                               "off: see that every board has its power, then delete it")
         self._ports = {tuple(pair) for pair in data["switch_on"]}
+        self.outdated = False  # whether the file may differ from self._ports
+        self._logged = None  # time.monotonic() of the last log line that said so
 
     def __iter__(self):
         return iter(sorted(self._ports))
@@ -50,43 +54,69 @@ class ToSwitchOn:
     def __contains__(self, port):
         return port in self._ports
 
-    def _store(self, ports):
+    def _write(self, ports):
+        """OSError when the file does not hold `ports`."""
         new = self._path.with_suffix(".new")
         with open(new, "w", encoding="utf-8") as f:
             json.dump({"switch_on": sorted(ports)}, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(new, self._path)
-        directory = os.open(self._path.parent, os.O_RDONLY)
+        os.replace(new, self._path)  # from here the file holds `ports`
+        self.outdated = False
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-
-    def add(self, port):
-        """GatewayError when the list cannot be stored: then the port must not be switched off."""
-        with self._lock:
-            if port in self._ports:
-                return
+            directory = os.open(self._path.parent, os.O_RDONLY)
             try:
-                self._store(self._ports | {port})
-            except OSError as exc:
-                raise GatewayError(f"{self._path} cannot be written ({exc.strerror}), so nothing was sent to the "
-                                   "switch") from None
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            # the file is the new one after a kill; whether it is after a power cut is not known, so it is written again
+            return self._failed(exc)
+        if self._logged is not None:
+            self._logged = None
+            log.warning("%s is up to date again", self._path)
+
+    def _failed(self, exc):
+        self.outdated = True
+        if self._logged is None or time.monotonic() - self._logged >= LOG_AGAIN:
+            self._logged = time.monotonic()
+            log.error("%s cannot be written (%s). It is out of date: a restart now may switch on a port that was "
+                      "switched off, or leave one off. Trying again", self._path, exc.strerror)
+
+    def _store(self):
+        try:
+            self._write(self._ports)
+        except OSError as exc:
+            self._failed(exc)
+
+    def add(self, port, needed):
+        """Note a port. When the file cannot be written: GatewayError if the note is `needed` first, and then nothing
+        has changed; else the port is noted in memory, and the file may be out of date."""
+        with self._lock:
+            if port in self._ports and not self.outdated:
+                return
+            if needed:
+                try:
+                    self._write(self._ports | {port})
+                except OSError as exc:
+                    raise GatewayError(f"{self._path} cannot be written ({exc.strerror}), so nothing was sent to the "
+                                       "switch") from None
             self._ports = self._ports | {port}
+            if not needed:
+                self._store()
 
     def remove(self, port):
-        """The switch has confirmed what was asked last. A list that cannot be stored is only logged: what was asked is
-        done, and the port goes from the file with the next change."""
+        """The switch has confirmed what was asked last."""
         with self._lock:
-            if port not in self._ports:
-                return
-            self._ports = self._ports - {port}
-            try:
-                self._store(self._ports)
-            except OSError as exc:
-                log.error("%s cannot be written (%s): a restart now would switch on switch %s port %s", self._path,
-                          exc.strerror, *port)
+            if port in self._ports or self.outdated:
+                self._ports = self._ports - {port}
+                self._store()
+
+    def store_again(self):
+        """Write the file once more if it is out of date."""
+        with self._lock:
+            if self.outdated:
+                self._store()
 
 
 @contextlib.contextmanager

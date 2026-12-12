@@ -36,6 +36,7 @@ ON_PAUSE = 1
 QUEUE = 30  # the most seconds a request waits for another port of its switch
 AGAIN_PAUSE = 10  # seconds between the tries to switch on a noted port in the background
 BUSY_PAUSE = 1  # the same, when the switch was busy and nothing was sent
+STORE_PAUSE = 10  # seconds between the tries to write a state file that is out of date
 LOG_AGAIN = 600  # the least seconds between two log lines for such tries that fail, for each port
 
 
@@ -62,10 +63,12 @@ class Power:
         self._lease_release = config.lease_release
         self._to_switch_on = state.ToSwitchOn(config.state_dir)
         self._left = [self._left_port(switch, port, config) for switch, port in self._to_switch_on]
-        self._lock = threading.Lock()  # for the next four
+        self._lock = threading.Lock()  # for the next six
         self._held = {}  # {(switch, port): _Hold}
         self._threads = set()
         self._trying = set()  # the (switch, port) that have a _switch_on thread
+        self._untaken = {}  # {(switch, port): BoardPort}, noted ones for which no such thread could be started
+        self._storing = False  # whether a _store_again thread runs
         self._writing = defaultdict(threading.Lock)  # {switch: held by the one action that writes to it}
         self._stopping = threading.Event()
 
@@ -127,6 +130,15 @@ class Power:
         thread.start()
         self._threads.add(thread)
 
+    def _side_thread(self, board, what, target, *args):
+        """_thread for what no answer may depend on: whether it could be started. If not, the log says so."""
+        try:
+            self._thread(target, *args)
+        except RuntimeError as exc:
+            log.error("switch %s port %s: no thread for %s: %s", board.switch, board.port, what, exc)
+            return False
+        return True
+
     def _run(self, board, opened, writing, action, future):
         key = (board.switch, board.port)
         result = fault = None
@@ -148,7 +160,9 @@ class Power:
                 else:
                     del self._held[key]
                     if key in self._to_switch_on:
-                        self._keep_trying(board, AGAIN_PAUSE)
+                        self._untaken[key] = board
+                for left in list(self._untaken.values()):
+                    self._keep_trying(left, AGAIN_PAUSE)
         finally:
             if fault:
                 future.set_exception(fault)
@@ -180,24 +194,48 @@ class Power:
         """What an answer says of a port that is still noted."""
         if (board.switch, board.port) not in self._to_switch_on:
             return ""
+        if self._to_switch_on.outdated:  # the next run may not know of it
+            return " The service keeps trying to switch it on."
         return " The service keeps trying to switch it on, after a restart too."
 
+    def _note(self, board, needed):
+        """Note that the port must end on. GatewayError when the note is `needed` and cannot be stored."""
+        self._to_switch_on.add((board.switch, board.port), needed)
+        self._keep_storing(board)
+
+    def _strike_off(self, board):
+        self._to_switch_on.remove((board.switch, board.port))
+        self._keep_storing(board)
+
+    def _keep_storing(self, board):
+        """If the state file is out of date, write it in the background until that succeeds."""
+        with self._lock:
+            if self._to_switch_on.outdated and not self._storing and not self._stopping.is_set():
+                self._storing = self._side_thread(board, "the state file", self._store_again)
+
+    def _store_again(self):
+        while not self._stopping.wait(STORE_PAUSE):
+            self._to_switch_on.store_again()
+            with self._lock:
+                if not self._to_switch_on.outdated:
+                    self._storing = False
+                    return
+
     def _set(self, board, opened, action):
-        key = (board.switch, board.port)
         if action == "on":
-            self._to_switch_on.add(key)
+            # sent even if it cannot be noted: refusing it would leave the port off
+            self._note(board, needed=False)
         at = self._ask(board, opened, action)
         if at is None:
             raise NotConfirmedError(f"switch {board.switch} port {board.port}: the switch did not confirm '{action}', "
                                     f"so its power is not known.{self._goes_on(board)} It can be tried again at once")
-        self._to_switch_on.remove(key)
+        self._strike_off(board)
         if action == "off":
             self._release_leases(board, "power-off")
         return Done(action, at, HOLDS[action])
 
     def _cycle(self, board, opened):
-        key = (board.switch, board.port)
-        self._to_switch_on.add(key)
+        self._note(board, needed=True)
         off_at = self._ask(board, opened, "off")
         if off_at:
             time.sleep(OFF_SECONDS)
@@ -207,7 +245,7 @@ class Power:
             if number:
                 time.sleep(ON_PAUSE)
             if on_at := self._ask(board, opened, "on"):
-                self._to_switch_on.remove(key)
+                self._strike_off(board)
                 break
         if off_at:
             # the board has lost its power, whether or not "on" was confirmed
@@ -224,7 +262,7 @@ class Power:
     def _release_leases(self, board, cause):
         if self._lease_release:
             with self._lock:
-                self._thread(_release_leases, board, cause)
+                self._side_thread(board, "the lease release", _release_leases, board, cause)
 
     def recover(self):
         """Go on, in the background, with what the last run had to leave."""
@@ -236,11 +274,13 @@ class Power:
 
     def _keep_trying(self, board, pause):
         """Switch a noted port on in the background, first after `pause` seconds, unless that is under way. The caller
-        has self._lock."""
+        has self._lock. If no thread can be started, the end of the next request does it, or the next service."""
         key = (board.switch, board.port)
-        if key not in self._trying and not self._stopping.is_set():
-            self._thread(self._switch_on, board, pause)
+        self._untaken[key] = board
+        if key in self._trying or self._stopping.is_set() or self._side_thread(
+                board, "the tries to switch it on", self._switch_on, board, pause):
             self._trying.add(key)
+            del self._untaken[key]
 
     def _switch_on(self, board, pause):
         """Try until the switch confirms "on", a request has settled the port, or the service stops."""
@@ -278,7 +318,7 @@ class Power:
         try:
             at, fault = self._write(board, opened, "on")
             if at:
-                self._to_switch_on.remove(key)
+                self._strike_off(board)
                 with self._lock:
                     # not over the hold of a request that has come meanwhile
                     self._held.setdefault(key, _Hold(HOLDS["on"], time.monotonic() + HOLDS["on"]))
@@ -294,9 +334,13 @@ class Power:
             with self._lock:
                 threads = list(self._threads)
             if not threads:
-                return
+                break
             for thread in threads:
                 thread.join()
+        self._to_switch_on.store_again()
+        if self._to_switch_on.outdated:
+            log.error("the state file is out of date at the end: the next start may switch on a port that was switched "
+                      "off, or leave one off")
 
 
 def _release_leases(board, cause):

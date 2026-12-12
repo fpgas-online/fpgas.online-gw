@@ -147,7 +147,9 @@ def open_power(board):
 
 
 def without_community(text):
-    """`text` for the log, with every SNMP community in the environment blotted out."""
+    """`text` for the log: without control characters, which a switch may send, and with every SNMP community in the
+    environment blotted out."""
+    text = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in text)
     secrets = {value for name, value in os.environ.items() if name.startswith(COMMUNITY_ENV) and value}
     for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "[community]")

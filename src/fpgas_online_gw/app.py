@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from snmp_switch.switches import PoeNotABoardPort, PoeRequestError
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
 
 from fpgas_online_gw import auth, console, ports, reach
 from fpgas_online_gw.errors import (
@@ -33,6 +34,7 @@ _WHOLE = re.compile(r"[1-9][0-9]{0,3}")
 # "off" and three "on", 20 seconds each, and the pauses), after at most 30 for the switch's other ports.
 POWER_WAIT = 120
 MOST_BODY = 1000
+BODY_WAIT = 10  # the most seconds for a body to arrive: a stop of the service waits for open requests
 WRONG_BODY = 'the body must be {"action": "on"}, {"action": "off"} or {"action": "cycle"}, and no more'
 
 # the names of two entries of a request's scope: its token's name, and what its log line says besides
@@ -92,10 +94,17 @@ def _lines(text):
 async def _action(request):
     """The action that the request's body names: exactly one, and nothing else in the body."""
     body = b""
-    async for part in request.stream():
-        body += part
-        if len(body) > MOST_BODY:
-            raise HTTPException(400, WRONG_BODY)
+    try:
+        async with asyncio.timeout(BODY_WAIT):
+            async for part in request.stream():
+                body += part
+                if len(body) > MOST_BODY:
+                    raise HTTPException(400, WRONG_BODY)
+    except TimeoutError:
+        raise HTTPException(408, f"the body did not arrive within {BODY_WAIT} seconds",
+                            {"Connection": "close"}) from None
+    except ClientDisconnect:  # nobody gets this answer, but the request's log line is an ordinary one
+        raise HTTPException(400, "the caller hung up before its body had arrived") from None
     try:
         pairs = json.loads(body, object_pairs_hook=list)  # a list of tuples, so a key given twice is seen
     except (ValueError, RecursionError):
