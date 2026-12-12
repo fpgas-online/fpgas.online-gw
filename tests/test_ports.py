@@ -211,8 +211,10 @@ def test_a_switch_whose_reading_hangs_does_not_hide_the_other(switches, hang):
 
 def test_no_reading_in_time_at_all(switches, hang):
     hang({1, 2})
+    began = time.monotonic()
     with pytest.raises(BusyError, match="did not end within 0.3 seconds"):
         ports.Readings().all()
+    assert time.monotonic() - began < 2
 
 
 def test_a_switch_removed_during_the_reading_is_an_error_on_its_ports(switches, gateway, monkeypatch):
