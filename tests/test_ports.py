@@ -236,7 +236,7 @@ def test_after_one_wait_in_vain_nobody_waits_for_the_same_reading(switches, monk
     assert by_port(readings.all())[1, 1]["power"] == "on"  # the reading that ended brings the switch back
     assert reads.count(1) == 1
     monkeypatch.setattr(ports, "KEEP_READING", 0)
-    monkeypatch.setattr(Switch, "get_hostname", lambda self: time.sleep(0.2))
+    monkeypatch.setattr(Switch, "get_hostname", lambda self: time.sleep(0.5 if self is switches[1] else 0))
     assert by_port(readings.all())[1, 1]["power"] == "on"  # and a later reading is waited for again
     assert reads.count(1) == 2
 
