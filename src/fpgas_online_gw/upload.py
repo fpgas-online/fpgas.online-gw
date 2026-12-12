@@ -116,7 +116,7 @@ def check_name(name):
         why = "it has a '/'"
     elif any(unicodedata.category(c) == "Cc" for c in name):
         why = "it has a control character"
-    elif "�" in name:  # what the HTTP server puts for bytes that are not UTF-8: the file would get another name
+    elif "\N{REPLACEMENT CHARACTER}" in name:  # the HTTP server puts it for bytes that are not UTF-8
         why = "it is not UTF-8"
     elif len(name.encode()) > MOST_NAME:
         why = f"it has more than {MOST_NAME} bytes"
