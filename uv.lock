@@ -307,11 +307,11 @@ name = "fpgas-online-gw"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "django", version = "5.2.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "django", version = "6.1.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "fastapi" },
     { name = "fpgas-online-poe" },
+    { name = "python-netgear-switch-library" },
     { name = "pyyaml" },
+    { name = "starlette" },
     { name = "uvicorn" },
 ]
 
@@ -324,10 +324,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "django", specifier = ">=4.2" },
     { name = "fastapi", specifier = ">=0.110" },
-    { name = "fpgas-online-poe", git = "https://github.com/fpgas-online/fpgas.online-poe.git" },
+    { name = "fpgas-online-poe", git = "https://github.com/fpgas-online/fpgas.online-poe.git?rev=5d416ceb1714e4b943d166a981a66f1ee914e6d7" },
+    { name = "python-netgear-switch-library", specifier = ">=0.1.post29" },
     { name = "pyyaml", specifier = ">=6" },
+    { name = "starlette", specifier = ">=1" },
     { name = "uvicorn", specifier = ">=0.27" },
 ]
 
@@ -341,7 +342,7 @@ dev = [
 [[package]]
 name = "fpgas-online-poe"
 version = "0.1.0"
-source = { git = "https://github.com/fpgas-online/fpgas.online-poe.git#5d416ceb1714e4b943d166a981a66f1ee914e6d7" }
+source = { git = "https://github.com/fpgas-online/fpgas.online-poe.git?rev=5d416ceb1714e4b943d166a981a66f1ee914e6d7#5d416ceb1714e4b943d166a981a66f1ee914e6d7" }
 dependencies = [
     { name = "channels" },
     { name = "django", version = "5.2.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },

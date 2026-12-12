@@ -7,3 +7,7 @@ class GatewayError(Exception):
 
 class ConfigError(GatewayError):
     """A file or a setting of the gateway is missing or wrong. The service does not start with one."""
+
+
+class BusyError(GatewayError):
+    """The gateway cannot do it now; the same request may work in a few seconds."""

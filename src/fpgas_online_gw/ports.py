@@ -4,26 +4,43 @@ All that speaks to a switch or knows its ports is the poe package's (snmp_switch
 switches file that FPGAS_SWITCHES_CONFIG names, and an SNMP community per switch from FPGAS_SWITCH_COMMUNITY_<index>.
 """
 
+import concurrent.futures
+import dataclasses
+import logging
 import os
-import threading
-import uuid
+import time
+import traceback
 from dataclasses import dataclass
+from datetime import datetime
 
 import yaml
-from django.core.cache.backends.locmem import LocMemCache
 from netgear_switch import get_model
 from netgear_switch.errors import UnknownModelError
-from snmp_switch.dashboard import cached_read_all
+from snmp_switch.dashboard import PortView, SwitchView, read_switch
 from snmp_switch.poller import board_ports
 from snmp_switch.switches import CONFIG_ENV, PoeConfigError, configured_specs, requested_port, switch_community
+from switch_setup.plan import vlan_id
 
-from fpgas_online_gw.errors import ConfigError
+from fpgas_online_gw.errors import BusyError, ConfigError
+from fpgas_online_gw.shared import Shared
 
-# Seconds for which a reading of a switch is given again before the switch is asked anew.
+log = logging.getLogger(__name__)
+
+# Seconds, from its end, for which a reading of a switch is given again before the switch is asked anew.
 KEEP_READING = 15
+# The most seconds a caller waits for readings that are under way.
+WAIT = 20
+
+MOST_SWITCHES = 19
 
 # IF-MIB ifOperStatus. Every other code (testing, dormant, not present, ...) is a fault, as on the site's dashboard.
 _LINKS = {1: "up", 2: "down"}
+
+# what _reading takes from the poe package
+_USED = {
+    SwitchView: {"index", "reachable", "error", "read_at", "ports"},
+    PortView: {"port", "link_up", "oper_status", "poe_admin_enabled", "poe_state", "poe_watts"},
+}
 
 
 @dataclass(frozen=True)
@@ -31,9 +48,7 @@ class BoardPort:
     switch: int
     port: int
     address: str  # of the board on it
-
-    def __str__(self):
-        return f"switch {self.switch} port {self.port}"
+    interface: str  # the gateway's, for this port alone
 
 
 def _whole(value, most):
@@ -41,9 +56,10 @@ def _whole(value, most):
 
 
 def _check_spec(spec):
-    # the switch's index and the port are each one number of a board's address
-    if not _whole(spec.index, 254) or not _whole(spec.access_ports, 254):
-        raise ConfigError("every index and every access_ports must be a whole number from 1 to 254")
+    # beyond these a port's VLAN (2000 + 100 x switch + port) would be another switch's, or none
+    if not _whole(spec.index, MOST_SWITCHES) or not _whole(spec.access_ports, 99):
+        raise ConfigError(f"every index must be a whole number from 1 to {MOST_SWITCHES}, and every access_ports one "
+                          "from 1 to 99")
     # is_access_port compares these with the port: one of another type would never be equal, so never be refused
     if not all(_whole(port, 999) for port in
                (spec.gateway_trunk_port, spec.house_uplink_port, *spec.downstream_trunk_ports)):
@@ -70,7 +86,7 @@ def _specs():
             raise ConfigError("two switches have the same index")
     except OSError as exc:
         raise ConfigError(f"{os.environ[CONFIG_ENV]}: cannot be read: {exc.strerror}") from None
-    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+    except (yaml.YAMLError, ValueError) as exc:  # ValueError: not text, or a date that is none
         raise ConfigError(f"{os.environ[CONFIG_ENV]}: not valid YAML: {' '.join(str(exc).split())}") from None
     except (KeyError, TypeError) as exc:
         raise ConfigError(f"{os.environ[CONFIG_ENV]}: not a switches file: {type(exc).__name__}: {exc}") from None
@@ -80,7 +96,12 @@ def _specs():
 
 
 def check():
-    """ConfigError when the switches file is not right or a switch has no SNMP community."""
+    """ConfigError when the poe package is not one this service can use, the switches file is not right, or a switch
+    has no SNMP community."""
+    for view, used in _USED.items():
+        if missing := sorted(used - {field.name for field in dataclasses.fields(view)}):
+            raise ConfigError(f"the installed fpgas-online-poe does not fit this service: its {view.__name__} has no "
+                              f"{', '.join(missing)}. Install the commit that this service's pyproject.toml names")
     for spec in _specs():
         try:
             switch_community(spec)
@@ -93,16 +114,26 @@ def board_port(switch, port, board_network):
     whole numbers, the first a configured switch's; PoeNotABoardPort for a port that is not an access port."""
     _specs()  # a file that is not right is the gateway's fault, not the caller's
     ref = requested_port({"switch": switch, "port": port})
-    return BoardPort(ref.switch, ref.port, f"{board_network}.{ref.switch}.{ref.port}")
+    # fpgas.online-infra's vlan_ports role makes one interface for each port, named for its VLAN
+    return BoardPort(ref.switch, ref.port, f"{board_network}.{ref.switch}.{ref.port}",
+                     f"v{vlan_id(ref.switch, ref.port)}")
+
+
+def _now():
+    return datetime.now().astimezone().isoformat()
+
+
+def _no_reading(switch, port, read_at, error):
+    return {"switch": switch, "port": port, "power": None, "power_state": None, "power_watts": None, "link": None,
+            "read_at": read_at, "error": f"switch {switch}: {error}"}
 
 
 def _reading(view, number, port):
-    """What `view` (the poe package's SwitchView) says of port `number`; `port` is its PortView, or None."""
-    reading = {"switch": view.index, "port": number, "power": None, "power_state": None, "power_watts": None,
-               "link": None, "read_at": view.read_at, "error": None}
-    if not view.reachable:  # view.ports may hold the values of an earlier reading: they are not given as today's
-        return reading | {"error": f"switch {view.index}: {view.error}"}
-    reading["read_at"] = view.good_at
+    """What `view` (a SwitchView) says of port `number`; `port` is its PortView, or None. The time is the start of the
+    switch's reading: a value may be newer than its time, never older."""
+    reading = _no_reading(view.index, number, view.read_at, view.error)
+    if not view.reachable:
+        return reading
     if port is None:
         return reading | {"error": f"switch {view.index} does not list this port"}
     if port.oper_status is None:
@@ -113,26 +144,52 @@ def _reading(view, number, port):
         why = f" ({view.error})" if view.error else ""
         return reading | {"error": f"switch {view.index} gave no power state for this port{why}"}
     return reading | {"power": "on" if port.poe_admin_enabled else "off", "power_state": port.poe_state,
-                      "power_watts": port.poe_watts}
+                      "power_watts": port.poe_watts, "error": None}
 
 
 class Readings:
-    """The switches' readings, shared by all callers. One per process."""
+    """The switches' readings, shared by all callers. One per process.
+
+    Each switch is read on its own, so a slow one holds up nobody who asks about the others for longer than WAIT. A
+    caller that comes during a reading gets that reading."""
 
     def __init__(self):
-        # the poe package wants a Django cache; this one lives in the process and needs no Django settings
-        self._cache = LocMemCache(uuid.uuid4().hex, {})
-        # a caller that comes while the switches are being read waits for that reading: without this the poe package
-        # gives it the one before, however old, or none
-        self._lock = threading.Lock()
+        self._shared = Shared(MOST_SWITCHES)
+        self._kept = {}  # {switch: (when it ended, SwitchView)}
+
+    def _read(self, index):
+        # runs for one caller at a time for each switch
+        if index in self._kept and time.monotonic() - self._kept[index][0] < KEEP_READING:
+            return self._kept[index][1]
+        view = read_switch(index)
+        self._kept[index] = (time.monotonic(), view)
+        return view
 
     def all(self):
-        """A reading of every access port of every switch. A switch that fails is an error on its own ports."""
+        """A reading of every access port of every switch. A switch that fails, or whose reading takes longer than WAIT,
+        is an error on its own ports; BusyError when no switch's reading ended in time."""
+        asked_at = _now()
         specs = _specs()
-        with self._lock:
-            views = {view.index: view for view in cached_read_all(self._cache, ttl=KEEP_READING)}
+        futures = {spec.index: self._shared.start(spec.index, lambda index=spec.index: self._read(index))
+                   for spec in specs}
+        ended, _ = concurrent.futures.wait(futures.values(), timeout=WAIT)
+        if not ended:
+            raise BusyError(f"the switches are being read, and that did not end within {WAIT} seconds")
         readings = []
         for spec in specs:
-            seen = {port.port: port for port in views[spec.index].ports}
-            readings += [_reading(views[spec.index], number, seen.get(number)) for number in board_ports(spec)]
+            future, error, view = futures[spec.index], None, None
+            if future not in ended:
+                error = f"its reading did not end within {WAIT} seconds"
+            elif fault := future.exception():
+                # without the exception's text: nobody has checked that it holds no community
+                log.error("switch %s: the reading failed: %s\n%s", spec.index, type(fault).__name__,
+                          "".join(traceback.format_tb(fault.__traceback__)))
+                error = f"the reading failed ({type(fault).__name__})"
+            else:
+                view = future.result()
+            if error:
+                readings += [_no_reading(spec.index, number, asked_at, error) for number in board_ports(spec)]
+                continue
+            seen = {port.port: port for port in view.ports}
+            readings += [_reading(view, number, seen.get(number)) for number in board_ports(spec)]
         return readings
