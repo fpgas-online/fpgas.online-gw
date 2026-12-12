@@ -17,7 +17,7 @@ def name_of(authorization, tokens):
     if len(authorization) != 1:
         return None
     scheme, _, token = authorization[0].partition(b" ")
-    if scheme.lower() != b"bearer":
+    if scheme.lower() != b"bearer" or not token:
         return None
     digest = hashlib.sha256(token).digest()
     found = None

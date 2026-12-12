@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from fpgas_online_gw import console
@@ -82,7 +84,7 @@ def test_nothing_received(tmp_path):
 
 
 def test_a_directory_that_went_away_is_not_nothing_received(tmp_path):
-    with pytest.raises(console.ConsoleError, match="not a directory"):
+    with pytest.raises(console.ConsoleError, match="cannot be reached"):
         console.newest(tmp_path / "gone", ADDRESS, 5)
 
 
@@ -90,6 +92,26 @@ def test_a_file_that_cannot_be_read(tmp_path):
     (tmp_path / f"{ADDRESS}.log").mkdir()  # open() fails for every user, root too
     with pytest.raises(console.ConsoleError, match="cannot be read"):
         console.newest(tmp_path, ADDRESS, 5)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="nothing is closed to root")
+@pytest.mark.parametrize("closed", ["console", "."])
+def test_a_directory_that_was_closed_is_not_nothing_received(tmp_path, closed):
+    directory = tmp_path / "console"
+    directory.mkdir()
+    (tmp_path / closed).chmod(0)
+    try:
+        with pytest.raises(console.ConsoleError, match="cannot be reached|may not be read"):
+            console.newest(directory, ADDRESS, 5)
+    finally:
+        (tmp_path / closed).chmod(0o755)
+
+
+def test_an_older_file_that_cannot_be_looked_for_is_an_error(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    with pytest.raises(console.ConsoleError, match="cannot be reached"):
+        console._exists(tmp_path / "file" / "below")  # "not a directory" is not "no such file"
+    assert console._exists(tmp_path / "none") is False
 
 
 @pytest.mark.parametrize("bad", ["no time here", "2026-12-12T13:00:01 no offset", "2026-12-12T13:00:01+10:30", ""])

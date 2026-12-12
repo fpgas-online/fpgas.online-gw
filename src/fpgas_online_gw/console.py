@@ -9,6 +9,7 @@ Three cases are kept apart: no receiver on this gateway, no line from this addre
 """
 
 import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -27,6 +28,29 @@ class Console:
     state: str  # "not_set_up", "nothing_received" or "received"
     lines: list | None  # [{"received", "text"}], oldest first; None: not set up
     older: bool  # the gateway holds lines older than these
+
+
+def directory_fault(path):
+    """Why this process cannot read files in the directory `path`, or None when it can."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as exc:
+        return f"{path} cannot be reached: {exc.strerror}"
+    if not stat.S_ISDIR(mode):
+        return f"{path} is not a directory"
+    if not os.access(path, os.R_OK | os.X_OK):
+        return f"{path} may not be read by this service's user"
+    return None
+
+
+def _exists(path):
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ConsoleError(f"{path} cannot be reached: {exc.strerror}") from None
+    return True
 
 
 def _parse(row, path, number):
@@ -65,8 +89,8 @@ def newest(directory, address, count):
     """The newest `count` lines from `address`, as a Console; ConsoleError when they cannot be read."""
     if directory is None:
         return Console("not_set_up", None, False)
-    if not directory.is_dir():
-        raise ConsoleError(f"{directory} is missing or is not a directory")
+    if fault := directory_fault(directory):
+        raise ConsoleError(fault)
     log = directory / f"{address}.log"
     found, older, left, read = [], False, READ_BYTES, None
     for path in (log, directory / f"{address}.log.1"):
@@ -83,7 +107,7 @@ def newest(directory, address, count):
             older = True
             break
     else:
-        older = (directory / f"{address}.log.2.gz").exists()
+        older = _exists(directory / f"{address}.log.2.gz")
     older = older or len(found) > count
     lines = [_parse(*row) for row in reversed(found[:count])]
     return Console("received" if lines or older else "nothing_received", lines, older)

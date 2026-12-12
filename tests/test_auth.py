@@ -5,7 +5,8 @@ import pytest
 
 from fpgas_online_gw import auth
 
-TOKENS = {"web": hashlib.sha256(b"one").digest(), "other": hashlib.sha256(b"two").digest()}
+TOKENS = {"web": hashlib.sha256(b"one").digest(), "other": hashlib.sha256(b"two").digest(),
+          "of-nothing": hashlib.sha256(b"").digest()}
 
 
 def test_each_token_gives_its_own_name():
@@ -16,6 +17,8 @@ def test_each_token_gives_its_own_name():
 @pytest.mark.parametrize("headers", [
     [], [b""], [b"Bearer"], [b"Bearer "], [b"Bearer three"], [b"one"], [b"Basic one"], [b"Bearer one two"],
     [b"Bearer \xff"], [b"Bearer one", b"Bearer one"],
+    # an empty token, whatever the file holds
+    [b"Bearer "], [b"bearer"],
     # the digest in the file is not a token
     [b"Bearer " + TOKENS["web"].hex().encode()],
 ])
