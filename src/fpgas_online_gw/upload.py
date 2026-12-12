@@ -6,19 +6,27 @@ real name. So a name that the visitor can see holds a whole file or what was the
 The steps at the board run in a thread of the upload's own, because paramiko waits without a limit in places. Every
 limit is outside that thread. A step that takes too long is ended by cutting the connection."""
 
+import asyncio
 import base64
 import fnmatch
 import logging
 import os
 import re
+import secrets
+import socket
 import stat
+import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import paramiko
+from starlette.requests import ClientDisconnect
 
-from fpgas_online_gw.errors import ConfigError, UploadError
+from fpgas_online_gw import ports
+from fpgas_online_gw.errors import BusyError, ConfigError, UploadError
 
 log = logging.getLogger(__name__)
 # paramiko logs each login, and several lines with a traceback for a board that is off. What matters of that is in this
@@ -115,3 +123,289 @@ def check_name(name):
     else:
         return
     raise UploadError(400, "refused", f"this cannot be the file's name: {why}")
+
+
+class _LimitedSocket(socket.socket):
+    """Ends the connection when the board has sent more than any upload needs."""
+
+    received = 0
+
+    def recv(self, *args):
+        data = super().recv(*args)
+        self.received += len(data)
+        if self.received > MOST_FROM_BOARD:
+            raise ConnectionError(f"the board sent more than {MOST_FROM_BOARD} bytes")
+        return data
+
+
+class _Link:
+    """The ssh connection to one board. Its methods may wait for the board without a limit: each is run in the upload's
+    thread, but for cut(), which makes whatever waits fail."""
+
+    def __init__(self, board, settings):
+        self._board = board
+        self._key = settings.key
+        self._host_keys = settings.keys_of(board.address)
+        self._transport = self._sftp = self._file = None
+        # No visitor's name starts with a dot, and no two uploads have the same one. So what an old connection still
+        # does on a board that comes back late never touches another upload.
+        self.temporary = f"{DIRECTORY}/.fpgas-gw-{secrets.token_hex(8)}"
+        self._socket = _LimitedSocket(socket.AF_INET, socket.SOCK_STREAM)
+        # Without this the system holds back the small last part of each piece until the board has confirmed the rest,
+        # which takes 40 ms: 64 MiB would need more than WHOLE_WAIT.
+        self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def connect(self):
+        """Log in. The board must show one of its pinned host keys before anything else happens."""
+        if not self._host_keys:
+            raise UploadError(502, "host-key", "the gateway has no ssh host key for the board on this port, so it does "
+                                               "not log in")
+        try:
+            # out through the port's own interface or not at all, as a ping (see reach.answers)
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self._board.interface.encode())
+        except OSError as exc:
+            raise UploadError(500, "gateway", f"the gateway cannot use its interface {self._board.interface}: "
+                                              f"{exc.strerror}") from None
+        try:
+            self._socket.settimeout(STEP_WAIT)
+            self._socket.connect((self._board.address, PORT))
+            transport = self._transport = paramiko.Transport(self._socket)
+            # a board has host keys of several kinds, and shows one: ask for a pinned kind first
+            security, pinned = transport.get_security_options(), {key.get_name() for key in self._host_keys}
+            security.key_types = sorted(security.key_types, key=lambda kind: _key_kind(kind) not in pinned)
+            transport.start_client()
+            shown = transport.get_remote_server_key()
+        except Exception as exc:  # what a board's bytes can make paramiko raise is not one family
+            raise _no_answer(exc) from exc
+        if shown not in self._host_keys:
+            raise UploadError(502, "host-key", "the board showed an ssh host key that is not the one the gateway has "
+                                               f"for it ({shown.fingerprint}), so the gateway did not log in")
+        try:
+            transport.auth_publickey(USER, self._key)
+        except paramiko.AuthenticationException as exc:
+            # paramiko has the same exception for a connection that ended before the board had decided
+            if not transport.is_active():
+                raise _no_answer(exc) from exc
+        except Exception as exc:
+            raise _no_answer(exc) from exc
+        if not transport.is_authenticated():
+            raise UploadError(502, "login", "the board answered, but refused the gateway's ssh key")
+
+    def create(self):
+        self._sftp = self._transport.open_sftp_client()
+        self._file = self._sftp.open(self.temporary, "wbx")  # x: a new file, never one that is there
+
+    def write(self, piece):
+        self._file.write(piece)  # it returns when the board has confirmed it
+
+    def size(self):
+        self._file.close()
+        return self._sftp.stat(self.temporary).st_size
+
+    def rename(self, name):
+        self._sftp.posix_rename(self.temporary, f"{DIRECTORY}/{name}")  # in one step, also over a file that is there
+
+    def remove(self):
+        """Whether there was one to remove."""
+        try:
+            self._sftp.remove(self.temporary)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def cut(self):
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # it was not connected, or is not any more
+
+    def close(self):
+        if self._transport:
+            self._transport.close()
+        self._socket.close()
+
+
+def _key_kind(algorithm):
+    """The kind of key that a signature algorithm of ssh is for: an RSA key has three."""
+    return "ssh-rsa" if algorithm.startswith("rsa-sha2-") else algorithm
+
+
+def _no_answer(exc):
+    return UploadError(502, "no-answer", f"the board did not answer ({_said(exc)})")
+
+
+def _said(exc):
+    """What an exception says, for an answer and the log: one short line, whatever the board put in it."""
+    text = ports.without_community(str(exc))[:200]
+    return text or type(exc).__name__
+
+
+class Uploads:
+    """One per process, used in the event loop's thread alone."""
+
+    def __init__(self, settings):
+        self._settings = settings
+        self._under_way = set()  # (switch, port)
+
+    async def store(self, board, name, declared, parts, gone, notes):
+        """Write `parts`, an asynchronous iterator of bytes, to DIRECTORY/`name` on the board of a ports.BoardPort.
+        `declared`: how many bytes the caller said there are, or None. `gone`: an asynchronous function that says
+        whether the caller has hung up. notes["bytes"] is how many bytes the board has confirmed. Returns the time at
+        which the file had its name; UploadError or BusyError when it did not get there."""
+        if declared is not None and declared > self._settings.max_bytes:
+            raise self._too_large()
+        key = (board.switch, board.port)
+        if key in self._under_way:
+            raise UploadError(409, "under-way", f"switch {board.switch} port {board.port} is being sent another file "
+                                                "now; try again when that has ended")
+        if len(self._under_way) >= MOST_UPLOADS:
+            raise BusyError(f"{MOST_UPLOADS} uploads are running already; try again in a few seconds")
+        upload = _Upload(_Link(board, self._settings), notes)
+        self._under_way.add(key)
+        try:
+            return await self._store(upload, name, declared, parts, gone)
+        except UploadError as exc:
+            raise UploadError(exc.status, exc.fault, f"switch {board.switch} port {board.port}: {exc}. "
+                                                     f"{await upload.undo()}") from exc
+        finally:
+            # the port is free when the thread has ended, so there are never more threads than MOST_UPLOADS
+            await upload.end(lambda: self._under_way.discard(key))
+
+    def _too_large(self):
+        return UploadError(413, "too-large", f"the file has more than {self._settings.max_bytes} bytes, the most that "
+                                             "this gateway takes")
+
+    async def _store(self, upload, name, declared, parts, gone):
+        await upload.connect()
+        await upload.create()
+        arrived = 0
+        while part := await upload.next(parts):
+            arrived += len(part)
+            if arrived > self._settings.max_bytes:
+                raise self._too_large()
+            if declared is not None and arrived > declared:
+                break
+            for start in range(0, len(part), PIECE):
+                await upload.write(part[start:start + PIECE])
+        if declared is not None and arrived != declared:
+            raise UploadError(400, "refused", f"the body is not as long as its Content-Length says ({declared})")
+        await upload.check(arrived)
+        if await gone():
+            raise _hung_up()
+        await upload.rename(name)
+        return datetime.now().astimezone()
+
+
+class _Upload:
+    """The steps of one upload, each with its limit, and what is known of the file on the board."""
+
+    def __init__(self, link, notes):
+        self._link = link
+        self._notes = notes
+        self._ends = time.monotonic() + WHOLE_WAIT
+        self._thread = ThreadPoolExecutor(1)
+        self._begun = self._naming = False  # whether create() and rename() were asked of the board
+
+    def _submit(self, step, *args):
+        try:
+            future = asyncio.wrap_future(self._thread.submit(step, *args))
+        except RuntimeError:  # no thread could be started: what was to run in it must not run later
+            self._thread.shutdown(wait=False, cancel_futures=True)
+            raise
+        future.add_done_callback(lambda future: future.cancelled() or future.exception())  # nobody may wait for it
+        return future
+
+    def _limit(self):
+        """(the seconds that the next step may take, whether that is because of the whole's limit)"""
+        left = self._ends - time.monotonic()
+        return max(0, min(left, STEP_WAIT)), left < STEP_WAIT
+
+    def _too_long(self):
+        return UploadError(504, "too-long", f"it had not ended after {WHOLE_WAIT} seconds; the board had confirmed "
+                                            f"{self._notes['bytes']} bytes by then")
+
+    async def _run(self, late, step, *args):
+        """The result of a step at the board; `late` is raised when it takes too long."""
+        limit, of_the_whole = self._limit()
+        future = self._submit(step, *args)
+        await asyncio.wait({future}, timeout=limit)
+        if not future.done():
+            raise self._too_long() if of_the_whole else late
+        return future.result()
+
+    async def _transfer(self, step, *args):
+        had = f"when the board had confirmed {self._notes['bytes']} bytes"
+        late = UploadError(502, "transfer", f"{had}, it said nothing more for {STEP_WAIT} seconds")
+        try:
+            return await self._run(late, step, *args)
+        except UploadError:
+            raise
+        except Exception as exc:
+            if not isinstance(exc, (paramiko.SSHException, OSError, EOFError)):
+                log.error("an upload failed in a way that is not foreseen", exc_info=exc)
+            raise UploadError(502, "transfer", f"{had}, the transfer failed ({_said(exc)})") from exc
+
+    async def connect(self):
+        await self._run(UploadError(502, "no-answer", f"the board did not answer within {STEP_WAIT} seconds"),
+                        self._link.connect)
+
+    async def create(self):
+        self._begun = True
+        await self._transfer(self._link.create)
+
+    async def next(self, parts):
+        """The next part of the body; b"" at its end."""
+        limit, of_the_whole = self._limit()
+        try:
+            async with asyncio.timeout(limit):
+                return await anext(parts, b"")
+        except TimeoutError:
+            raise self._too_long() if of_the_whole else UploadError(
+                408, "body-late", f"nothing more of the body arrived for {STEP_WAIT} seconds") from None
+        except ClientDisconnect:
+            raise _hung_up() from None
+
+    async def write(self, piece):
+        await self._transfer(self._link.write, piece)
+        self._notes["bytes"] += len(piece)
+
+    async def check(self, size):
+        if (found := await self._transfer(self._link.size)) != size:
+            raise UploadError(502, "transfer", f"the board has {found} bytes of the file's {size}")
+
+    async def rename(self, name):
+        self._naming = True
+        await self._transfer(self._link.rename, name)
+
+    async def undo(self):
+        """Remove what was written, if the board still answers. What is known of the board then, as a sentence."""
+        if not self._begun:
+            return "Nothing was written to the board"
+        # in the same thread and on the same connection, so the board does it after all that it was asked before
+        future = self._submit(self._link.remove)
+        await asyncio.wait({future}, timeout=REMOVE_WAIT)
+        if future.done() and not future.exception():
+            if self._naming and not future.result():
+                return "The whole file is on the board all the same, under its name"
+            return "Nothing of it is left on the board, and what had its name before is as it was"
+        if self._naming:
+            return ("The board has the whole file or what was there before under that name, and may have a copy as "
+                    f"{self._link.temporary}")
+        return ("What had its name before is as it was. A part of the file may be left on the board as "
+                f"{self._link.temporary}")
+
+    async def end(self, ended):
+        """Close the connection, and call `ended` when the thread is free of it."""
+        self._link.cut()  # so that nothing waits for the board any longer
+        try:
+            future = self._submit(self._link.close)
+        except RuntimeError:
+            self._link.close()
+            return ended()
+        future.add_done_callback(lambda _: ended())
+        self._thread.shutdown(wait=False)
+        await asyncio.wait({future}, timeout=CLOSE_WAIT)
+
+
+def _hung_up():  # nobody gets this answer, but the request's log line is an ordinary one
+    return UploadError(400, "hung-up", "the caller hung up before its file was stored")
