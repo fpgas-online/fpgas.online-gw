@@ -14,6 +14,7 @@ import yaml
 from fpgas_online_gw import cli
 from fpgas_online_gw.app import create_app
 from fpgas_online_gw.config import load_config
+from fpgas_online_gw.errors import ConfigError
 from tests.conftest import TOKEN
 
 README = (Path(__file__).parent.parent / "README.md").read_text()
@@ -25,6 +26,7 @@ def started(monkeypatch):
     calls = []
     monkeypatch.setattr(cli.uvicorn, "run", lambda app, **options: calls.append(options))
     monkeypatch.setattr(cli.shutil, "which", lambda program: f"/usr/bin/{program}")
+    monkeypatch.setattr(cli.reach, "check_network", lambda network: None)
     return calls
 
 
@@ -63,10 +65,22 @@ def test_a_missing_community_stops(gateway, started, capsys, monkeypatch):
     assert "FPGAS_SWITCH_COMMUNITY_1" in stopped_with(capsys, gateway, started)
 
 
-@pytest.mark.parametrize("program", ["ping", "snmpget", "snmpbulkwalk"])
+@pytest.mark.parametrize("program", ["ip", "ping", "snmpget", "snmpbulkwalk"])
 def test_a_missing_program_stops(gateway, started, capsys, monkeypatch, program):
     monkeypatch.setattr(cli.shutil, "which", lambda p: None if p == program else p)
     assert program in stopped_with(capsys, gateway, started)
+
+
+def test_a_machine_that_is_not_on_the_boards_network_stops(gateway, started, capsys, monkeypatch):
+    def elsewhere(network):
+        raise ConfigError(f"no address in {network}")
+    monkeypatch.setattr(cli.reach, "check_network", elsewhere)
+    assert "no address in 10.21" in stopped_with(capsys, gateway, started)
+
+
+def test_a_poe_package_that_does_not_fit_stops(gateway, started, capsys, monkeypatch):
+    monkeypatch.setitem(cli.ports._USED, cli.ports.PortView, {"port", "a_new_field"})
+    assert "a_new_field" in stopped_with(capsys, gateway, started)
 
 
 def test_a_token_and_its_line_for_the_file(gateway, capsys):
@@ -94,8 +108,8 @@ def free_port():
 def test_the_real_service_answers_on_127_0_0_1_only_and_logs_no_token(gateway, tmp_path):
     port = free_port()
     gateway.write(port=port)
-    for program in cli.PROGRAMS:  # the service looks for them; nothing here runs one
-        (tmp_path / program).write_text("#!/bin/sh\nexit 2\n")
+    for program in cli.PROGRAMS:  # the service looks for them, and asks ip for this machine's addresses
+        (tmp_path / program).write_text("""#!/bin/sh\necho '[{"addr_info": [{"local": "10.21.0.1"}]}]'\n""")
         (tmp_path / program).chmod(0o755)
     output = tmp_path / "output"
     with open(output, "w") as f:

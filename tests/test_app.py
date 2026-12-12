@@ -1,4 +1,8 @@
+import hashlib
 import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +11,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from fpgas_online_gw import ports, reach
 from fpgas_online_gw.app import create_app
 from fpgas_online_gw.config import load_config
+from fpgas_online_gw.errors import BusyError
 from tests.conftest import TOKEN
 from tests.test_ports import switches  # noqa: F401 (fixture)
 
@@ -27,7 +32,7 @@ def client(app):
 def pinged(monkeypatch):
     """The addresses that were pinged; every one answers."""
     seen = []
-    monkeypatch.setattr(reach, "answers", lambda address: seen.append(address) or True)
+    monkeypatch.setattr(reach, "answers", lambda address, interface: seen.append((address, interface)) or True)
     return seen
 
 
@@ -102,13 +107,13 @@ def test_reachable(client, pinged, monkeypatch):
     answer = client.get("/api/ports/1/4/reachable").json()
     assert (answer["switch"], answer["port"], answer["reachable"]) == (1, 4, True)
     assert answer["at"][10] == "T"
-    assert pinged == ["10.21.1.4"]
-    monkeypatch.setattr(reach, "answers", lambda address: False)
+    assert pinged == [("10.21.1.4", "v2104")]
+    monkeypatch.setattr(reach, "answers", lambda address, interface: False)
     assert client.get("/api/ports/1/4/reachable").json()["reachable"] is False
 
 
 def test_a_ping_that_cannot_be_run_is_an_error(client, monkeypatch):
-    def broken(address):
+    def broken(address, interface):
         raise reach.PingError("ping cannot be run: no such file")
     monkeypatch.setattr(reach, "answers", broken)
     answer = client.get("/api/ports/1/4/reachable")
@@ -154,13 +159,16 @@ def test_a_bad_number_of_lines(client, lines):
 def test_a_place_that_is_not_a_board_port(client, pinged, what, place, status):
     answer = client.get(f"/api/ports/{place}/{what}", params={"address": "10.0.0.1", "host": "example.org"})
     assert answer.status_code == status
+    assert set(answer.json()) == {"error"}
     assert answer.json()["error"]
+    if status == 403:
+        assert "is not a port a board can be on" in answer.json()["error"]
     assert pinged == []
 
 
 def test_an_address_in_the_query_is_not_used(client, pinged):
     client.get("/api/ports/1/4/reachable", params={"address": "10.0.0.1"})
-    assert pinged == ["10.21.1.4"]
+    assert pinged == [("10.21.1.4", "v2104")]
 
 
 @pytest.mark.parametrize("path", ["/api/ports", "/api/ports/1/4/reachable", "/api/ports/1/4/console"])
@@ -169,6 +177,55 @@ def test_a_switches_file_that_breaks_is_the_gateways_fault(client, gateway, path
     answer = client.get(path)
     assert answer.status_code == 500
     assert "switches.yml" in answer.json()["error"]
+
+
+def test_healthz_answers_while_every_thread_waits(app, monkeypatch):
+    end = threading.Event()
+    monkeypatch.setattr(ports.Readings, "all", lambda self: end.wait(10) and [])
+    with TestClient(app, headers=AUTH) as client, ThreadPoolExecutor(60) as pool:
+        waiting = [pool.submit(client.get, "/api/ports") for _ in range(60)]  # more than the server's threads
+        time.sleep(0.5)
+        began = time.monotonic()
+        health = client.get("/healthz")
+        took = time.monotonic() - began
+        assert not any(w.done() for w in waiting)
+        end.set()
+        assert all(w.result(10).status_code == 200 for w in waiting)
+    assert health.status_code == 200
+    assert took < 2
+
+
+def test_what_cannot_be_done_now_is_503(client, monkeypatch):
+    def busy(*_):
+        raise BusyError("8 are running")
+    monkeypatch.setattr(ports.Readings, "all", busy)
+    monkeypatch.setattr(reach.Pings, "answers", busy)
+    for path in ("/api/ports", "/api/ports/1/4/reachable"):
+        answer = client.get(path)
+        assert (answer.status_code, answer.json()) == (503, {"error": "8 are running"})
+
+
+def test_an_unforeseen_fault_is_json_too_and_does_not_tell_its_text(app, monkeypatch):
+    def broken(self):
+        raise RuntimeError("inner text")
+    monkeypatch.setattr(ports.Readings, "all", broken)
+    answer = TestClient(app, headers=AUTH, raise_server_exceptions=False).get("/api/ports")
+    assert answer.status_code == 500
+    assert set(answer.json()) == {"error"}
+    assert "inner text" not in answer.text
+
+
+@pytest.mark.parametrize("method, path", [("HEAD", "/healthz"), ("POST", "/healthz"), ("POST", "/api/ports")])
+def test_another_method_is_405(client, method, path):
+    assert client.request(method, path).status_code == 405
+
+
+def test_an_empty_token_never_opens_it(gateway):
+    config = load_config(gateway.gw_yaml)
+    config.tokens["of-nothing"] = hashlib.sha256(b"").digest()
+    for header in ("Bearer", "Bearer "):
+        client = TestClient(create_app(config), headers={"Authorization": header})
+        assert client.get("/api/ports/1/4/console").status_code == 401
 
 
 def test_nothing_is_written(app):

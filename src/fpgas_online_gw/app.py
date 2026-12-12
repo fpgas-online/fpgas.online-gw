@@ -2,7 +2,6 @@
 
 import logging
 import re
-from datetime import datetime
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -11,7 +10,7 @@ from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 
 from fpgas_online_gw import auth, console, ports, reach
-from fpgas_online_gw.errors import GatewayError
+from fpgas_online_gw.errors import BusyError, GatewayError
 
 log = logging.getLogger(__name__)
 
@@ -74,17 +73,30 @@ async def _http_exception(request: Request, exc: HTTPException):
     return JSONResponse({"error": exc.detail}, exc.status_code, exc.headers)
 
 
+async def _not_a_board_port(request: Request, exc: PoeNotABoardPort):
+    return JSONResponse({"error": f"{exc} is not a port a board can be on: it is a trunk, an uplink, or outside the "
+                                  "switch's access ports"}, 403)
+
+
+async def _unexpected(request: Request, exc: Exception):
+    # starlette raises the exception again after this answer, so the log gets it
+    return JSONResponse({"error": "a fault in the gateway's service; its log says more"}, 500)
+
+
 def create_app(config):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TokenGuard, tokens=config.tokens)
     app.add_exception_handler(HTTPException, _http_exception)
     app.add_exception_handler(PoeRequestError, _answer(400))
-    app.add_exception_handler(PoeNotABoardPort, _answer(403))
+    app.add_exception_handler(PoeNotABoardPort, _not_a_board_port)
     app.add_exception_handler(GatewayError, _answer(500))
+    app.add_exception_handler(BusyError, _answer(503))
+    app.add_exception_handler(Exception, _unexpected)
     readings = ports.Readings()
+    pings = reach.Pings()
 
     @app.get(OPEN_PATH)
-    def healthz():
+    async def healthz():  # async: it needs no thread, so it answers while every thread is busy
         return {"ok": True}
 
     @app.get("/api/ports")
@@ -94,8 +106,8 @@ def create_app(config):
     @app.get("/api/ports/{switch}/{port}/reachable")
     def reachable(switch: str, port: str):
         board = ports.board_port(switch, port, config.board_network)
-        return {"switch": board.switch, "port": board.port, "reachable": reach.answers(board.address),
-                "at": datetime.now().astimezone().isoformat()}
+        answered, began = pings.answers(board)
+        return {"switch": board.switch, "port": board.port, "reachable": answered, "at": began.isoformat()}
 
     @app.get("/api/ports/{switch}/{port}/console")
     def console_lines(switch: str, port: str, lines: str = "300"):

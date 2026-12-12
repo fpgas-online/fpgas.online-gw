@@ -7,19 +7,19 @@ import sys
 
 import uvicorn
 
-from fpgas_online_gw import auth, ports
+from fpgas_online_gw import auth, ports, reach
 from fpgas_online_gw.app import create_app
 from fpgas_online_gw.config import TOKEN_NAME, load_config
 from fpgas_online_gw.errors import ConfigError
 
 CONFIG = "/etc/fpgas-online/gw.yaml"
 HOST = "127.0.0.1"  # not a setting: nginx gives the service its outside address and TLS
-PROGRAMS = ("ping", "snmpget", "snmpbulkwalk")
+PROGRAMS = ("ip", "ping", "snmpget", "snmpbulkwalk")
 
 
 def _check_programs():
     if missing := [program for program in PROGRAMS if shutil.which(program) is None]:
-        raise ConfigError(f"not installed: {', '.join(missing)} (Debian packages iputils-ping and snmp)")
+        raise ConfigError(f"not installed: {', '.join(missing)} (Debian packages iproute2, iputils-ping and snmp)")
 
 
 def serve(path):
@@ -27,6 +27,7 @@ def serve(path):
         config = load_config(path)
         ports.check()
         _check_programs()
+        reach.check_network(config.board_network)
     except ConfigError as exc:
         print(f"fpgas-gw: {exc}", file=sys.stderr)
         return 1
