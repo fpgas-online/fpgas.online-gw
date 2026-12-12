@@ -1,26 +1,33 @@
 ## Background
 
-This repo is part of the [fpgas.online](https://fpgas.online) FPGA-as-a-Service
-platform. It provides the gateway board-access service: a FastAPI app on the
-site gateway that gives the web tier (co-located site or remote aggregator) an
-authenticated HTTP/WS API for board inventory, daemon pass-through, PoE power
-and events — so nothing outside the gateway needs the private Pi network,
-SNMP credentials, or redis. Contract:
-`tweed-split-design/docs/07-pr-contract.md` ("Gateway service contract").
+This repo is part of the [fpgas.online](https://fpgas.online) FPGA-as-a-Service platform. It is the HTTP service on a
+site's gateway: the site's web server asks it about the switch ports and the boards on them, so the web server needs no
+access to the boards' network and no SNMP community. The README has the endpoints, the configuration and the reasons.
+
+It only reads so far. Power, uploads, live events, the terminal and video are not in it yet.
 
 ## Repository Overview
 
-- `src/fpgas_online_gw/config.py` — `gw.yaml` + `gw-secrets.yaml` loading/validation
-- `src/fpgas_online_gw/boards.py` — `tt-boards.yaml` + legacy boards; the ONLY home of slug→address
-- `src/fpgas_online_gw/app.py` — FastAPI app (`/api/*`, `/pistat/*`, `/internal/event`)
-- `src/fpgas_online_gw/auth.py`, `events.py`, `poe.py` — bearer tokens, redis pub/sub, SNMP (swappable)
-- `src/fpgas_online_gw/cli.py`, `dhcp_script.py`, `netconsole.py` — `fpgas-gw` + hook console scripts
-- `tests/` — pytest; stub daemon via httpx MockTransport, fakeredis, mocked `poe`
+- `src/fpgas_online_gw/cli.py`: `fpgas-gw serve` and `fpgas-gw token <name>`; every check before the start
+- `src/fpgas_online_gw/config.py`: reads and checks `gw.yaml`
+- `src/fpgas_online_gw/auth.py`: makes tokens and checks them
+- `src/fpgas_online_gw/app.py`: the endpoints, the token guard around all of them, errors, the request log
+- `src/fpgas_online_gw/ports.py`: the only module that knows switches and addresses; uses the poe package for both
+- `src/fpgas_online_gw/reach.py`: ping
+- `src/fpgas_online_gw/console.py`: the netconsole receiver's files
+- `tests/`: pytest. Fake switches are given to the poe package's real reader; `ping` is a script
 
-Invariants: address derivation (`10.21.<switch>.<port>`, legacy
-`10.21.0.<100+port>`) lives only in `boards.py`; IPs never leave the API
-(`ip_hidden: true`); GETs are public, POSTs + `/api/events` + `shell-url`
-need a bearer token; hooks are fail-silent and must never block dnsmasq.
+## Invariants
+
+- No list of boards. Everything is addressed by `<switch>/<port>`; only the site knows which board is on a port.
+- A caller never names an address, a file or a host. `ports.board_port` is the only way from a request to an address.
+- The token guard wraps the whole application, so a new endpoint needs a token without anything being added to it.
+  `/healthz` is the only exception.
+- A token is never stored, logged or repeated in a message.
+- The service listens on 127.0.0.1 only.
+- A wrong configuration stops the service with one line. A failure is an error with its reason, never "off", "down",
+  "not reachable" or an empty console.
+- SNMP is the poe package's (`snmp_switch`). Do not write a second reader here: change that package instead.
 
 ## Conventions
 
@@ -35,7 +42,6 @@ need a bearer token; hooks are fail-silent and must never block dnsmasq.
 
 | Repo | Purpose |
 |------|---------|
-| [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra) | Ansible; `board-access` role deploys this service |
-| [fpgas.online-tt](https://github.com/fpgas-online/fpgas.online-tt) | Pi-side daemon this service proxies to (`:8765`) |
-| [fpgas.online-site](https://github.com/fpgas-online/fpgas.online-site) | Django site; consumes this API via `FPGAS_GATEWAYS` |
-| [fpgas.online-poe](https://github.com/fpgas-online/fpgas.online-poe) | Switch VLAN/PoE tooling; same SNMP approach |
+| [fpgas.online-poe](https://github.com/fpgas-online/fpgas.online-poe) | Reads the switches and says which ports are board ports; a dependency of this service |
+| [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra) | Ansible: the switches file and the netconsole receiver; the role that installs this service comes later |
+| [fpgas.online-site](https://github.com/fpgas-online/fpgas.online-site) | The Django site, which will call this service |
