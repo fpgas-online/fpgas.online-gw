@@ -137,7 +137,8 @@ def _uploads(data):
     if type(value["max_bytes"]) is not int or not 1 <= value["max_bytes"] <= MOST_MAX_BYTES:
         raise ConfigError(f"'uploads': 'max_bytes' must be a whole number from 1 to {MOST_MAX_BYTES}")
     try:
-        return upload.Settings(upload.read_key(value["key"]), upload.read_known_hosts(value["known_hosts"]),
+        return upload.Settings(upload.read_key(value["key"]),
+                               upload.read_known_hosts(value["known_hosts"], _board_network(data["board_network"])),
                                value["max_bytes"])
     except ConfigError as exc:
         raise ConfigError(f"'uploads': {exc}") from None

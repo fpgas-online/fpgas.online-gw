@@ -86,6 +86,10 @@ def test_a_key_with_a_passphrase(gateway, files):
     # what paramiko would pass over, or never match
     f"@revoked 10.21.1.4 {LINE}", f"@cert-authority * {LINE}", f"|1|aaaa|bbbb {LINE}", f"[10.21.1.4]:22 {LINE}",
     f"*,!10.21.1.4 {LINE}", f"10.21.1.4, {LINE}",
+    # no board has such an address
+    f"pi4.example {LINE}", f"pi4.example,10.21.1.4 {LINE}", f"10.21.0.0/16 {LINE}", f"192.168.*.* {LINE}",
+    f"10.21.1. {LINE}", f"10.21.1.04 {LINE}", f"10.21.0.1 {LINE}", f"10.21.1.4,10.21.1.04 {LINE}",
+    f"10.21.20.1 {LINE}", f"10.21.1.100 {LINE}", f"10.21.1 {LINE}", f"fe80::1 {LINE}",
 ])
 def test_a_line_of_the_known_hosts_that_is_wrong(gateway, files, line):
     (files / "known_hosts").write_text(f"# the boards\n\n10.21.1.5 {LINE}\n{line}\n")
@@ -98,6 +102,22 @@ def test_known_hosts_without_a_key(gateway, files, content):
     assert "has no host key" in refused(gateway)
 
 
+@pytest.mark.parametrize("pattern", ["*", "10.*", "10.21.*", "10.21.?.?", "10.2?.19.99", "1?.21.*.4"])
+def test_patterns_that_boards_match(gateway, files, pattern):
+    (files / "known_hosts").write_text(f"{pattern} {LINE}\n")
+    assert load_config(gateway.gw_yaml).uploads.host_keys == ((pattern, KEY),)
+
+
+def test_a_byte_order_mark_is_passed_over(gateway, files):
+    (files / "known_hosts").write_text(f"10.21.1.4 {LINE}\n", encoding="utf-8-sig")
+    assert load_config(gateway.gw_yaml).uploads.keys_of("10.21.1.4") == [KEY]
+
+
+def test_a_broken_certificate_beside_the_key(gateway, files):
+    (files / "key-cert.pub").write_text("no certificate")
+    assert f"{files / 'key'}-cert.pub" in refused(gateway)
+
+
 def test_known_hosts_that_are_not_text(gateway, files):
     (files / "known_hosts").write_bytes(b"\xff\xfe\n")
     assert "is not text" in refused(gateway)
@@ -106,7 +126,7 @@ def test_known_hosts_that_are_not_text(gateway, files):
 def test_which_lines_are_a_boards(files):
     (files / "known_hosts").write_text(f"10.21.1.*,10.21.2.1 {LINE} a comment\n"
                                        f"10.21.1.? {OTHER.get_name()} {OTHER.get_base64()}\n")
-    settings = upload.Settings(KEY, upload.read_known_hosts(files / "known_hosts"), 1)
+    settings = upload.Settings(KEY, upload.read_known_hosts(files / "known_hosts", "10.21"), 1)
     assert settings.keys_of("10.21.1.4") == [KEY, OTHER]
     assert settings.keys_of("10.21.1.40") == [KEY]
     assert settings.keys_of("10.21.2.1") == [KEY]

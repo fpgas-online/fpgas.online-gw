@@ -76,14 +76,18 @@ def read_key(path):
     except ConfigError:
         raise
     except Exception:  # what paramiko and cryptography raise for a file that is no key is not one family
-        raise ConfigError(f"{path}: is not a private ssh key without a passphrase") from None
+        certificate = f"{path}-cert.pub"  # paramiko reads it by itself, as ssh does
+        beside = f", or the certificate beside it, {certificate}, is wrong" if os.path.exists(certificate) else ""
+        raise ConfigError(f"{path}: is not a private ssh key without a passphrase{beside}") from None
 
 
-def read_known_hosts(path):
-    """Settings.host_keys from a known_hosts file, or ConfigError. A line that would never match is an error: without
-    it, its board would refuse every file and nobody would know why."""
+def read_known_hosts(path, board_network):
+    """Settings.host_keys from a known_hosts file, or ConfigError. An address that no board can have is an error: the
+    upload to the board that was meant would be refused, long after the mistake."""
+    boards = [f"{board_network}.{switch}.{port}" for switch in range(1, ports.MOST_SWITCHES + 1)
+              for port in range(1, ports.MOST_PORTS + 1)]
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()  # sig: without a byte order mark
     except OSError as exc:
         raise ConfigError(f"{path}: cannot be read: {exc.strerror}") from None
     except ValueError:
@@ -93,15 +97,17 @@ def read_known_hosts(path):
         fields = line.split()
         if not fields or fields[0].startswith("#"):
             continue
-        if not re.fullmatch(r"[^@|!\[\],]+(,[^@|!\[\],]+)*", fields[0]):
-            raise ConfigError(f"{path}: line {number} must begin with addresses, in which * and ? may stand; a marker, "
-                              "a hashed name, a '!' and a port are not supported")
+        patterns = fields[0].split(",")
+        if not all(re.fullmatch(r"[0-9.*?]+", pattern) and fnmatch.filter(boards, pattern) for pattern in patterns):
+            raise ConfigError(f"{path}: line {number} must begin with addresses of boards, {board_network}.<switch>."
+                              "<port>, in which * and ? may stand. A host name, another network, a marker, a hashed "
+                              "name, a '!' and a port are errors")
         try:
             kind, data = fields[1:3]
             key = paramiko.PKey.from_type_string(kind, base64.b64decode(data, validate=True))
         except Exception:  # as in read_key
             raise ConfigError(f"{path}: line {number} has no host key of a kind that this service knows") from None
-        found += [(pattern, key) for pattern in fields[0].split(",")]
+        found += [(pattern, key) for pattern in patterns]
     if not found:
         raise ConfigError(f"{path}: has no host key, so no board could be given a file")
     return tuple(found)
