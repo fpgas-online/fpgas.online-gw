@@ -1,6 +1,8 @@
 """Which ports there are, and their readings. The switches are fakes given to the poe package's own reader: everything
 above the SNMP client is the real code."""
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pytest
@@ -80,6 +82,18 @@ def test_a_reading(switches):
                               "link": "down", "read_at": read_at, "error": None}
 
 
+def test_the_time_is_when_the_values_were_read_not_when_the_reading_began(switches, monkeypatch):
+    read = Switch.get_poe
+    got = {}
+
+    def get_poe(self):
+        got[self] = datetime.now().astimezone()
+        return read(self)
+
+    monkeypatch.setattr(Switch, "get_poe", get_poe)
+    assert datetime.fromisoformat(by_port(ports.Readings().all())[1, 1]["read_at"]) >= got[switches[1]]
+
+
 def test_a_link_that_is_neither_up_nor_down_is_a_fault(switches):
     switches[1].ports[2] = link(3, 7)
     assert by_port(ports.Readings().all())[1, 3]["link"] == "fault"
@@ -137,6 +151,16 @@ def test_callers_share_a_reading(switches):
     assert switches[1].reads == 1
     ports.Readings().all()  # another service's store is its own
     assert switches[1].reads == 2
+
+
+def test_a_caller_during_the_first_reading_waits_for_it(switches, monkeypatch):
+    read = Switch.get_ports
+    monkeypatch.setattr(Switch, "get_ports", lambda self: time.sleep(0.2) or read(self))
+    readings = ports.Readings()
+    with ThreadPoolExecutor(2) as pool:
+        first, second = pool.map(lambda _: readings.all(), range(2))
+    assert first == second
+    assert all(r["error"] is None for r in second)
 
 
 def test_the_port_a_caller_names(gateway):
