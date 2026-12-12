@@ -8,8 +8,10 @@ import concurrent.futures
 import dataclasses
 import logging
 import os
+import threading
 import time
 import traceback
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,10 +20,18 @@ from netgear_switch import get_model
 from netgear_switch.errors import UnknownModelError
 from snmp_switch.dashboard import PortView, SwitchView, read_switch
 from snmp_switch.poller import board_ports
-from snmp_switch.switches import CONFIG_ENV, PoeConfigError, configured_specs, requested_port, switch_community
+from snmp_switch.switches import (
+    CONFIG_ENV,
+    PoeConfigError,
+    configured_specs,
+    is_access_port,
+    open_port,
+    requested_port,
+    switch_community,
+)
 from switch_setup.plan import vlan_id
 
-from fpgas_online_gw.errors import BusyError, ConfigError
+from fpgas_online_gw.errors import BusyError, ConfigError, GatewayError
 from fpgas_online_gw.shared import Shared
 
 log = logging.getLogger(__name__)
@@ -95,18 +105,22 @@ def _specs():
     return sorted(specs, key=lambda spec: spec.index)
 
 
-def check():
-    """ConfigError when the poe package is not one this service can use, the switches file is not right, or a switch
-    has no SNMP community."""
+def check(never_switch=()):
+    """ConfigError when the poe package is not one this service can use, the switches file is not right, a switch has
+    no SNMP community, or a (switch, port) of `never_switch` is not an access port."""
     for view, used in _USED.items():
         if missing := sorted(used - {field.name for field in dataclasses.fields(view)}):
             raise ConfigError(f"the installed fpgas-online-poe does not fit this service: its {view.__name__} has no "
                               f"{', '.join(missing)}. Install the commit that this service's pyproject.toml names")
-    for spec in _specs():
+    specs = _specs()
+    for spec in specs:
         try:
             switch_community(spec)
         except PoeConfigError as exc:
             raise ConfigError(str(exc)) from None
+    for switch, port in sorted(never_switch):
+        if not any(spec.index == switch and is_access_port(spec, port) for spec in specs):
+            raise ConfigError(f"'never_switch': switch {switch} port {port} is not an access port of the switches file")
 
 
 def board_port(switch, port, board_network):
@@ -117,6 +131,18 @@ def board_port(switch, port, board_network):
     # fpgas.online-infra's vlan_ports role makes one interface for each port, named for its VLAN
     return BoardPort(ref.switch, ref.port, f"{board_network}.{ref.switch}.{ref.port}",
                      f"v{vlan_id(ref.switch, ref.port)}")
+
+
+def open_power(board):
+    """The poe package's object for the power of a BoardPort: its set(on) writes and gives what the switch says
+    afterwards, "on" or "off" (None: the switch does not list the port). It raises when the switch did not confirm the
+    write. Everything it needs of the switches file is read here, so a file that breaks between "off" and "on" does no
+    harm. Nothing is sent to the switch yet."""
+    _specs()
+    try:
+        return open_port(requested_port({"switch": board.switch, "port": board.port}))
+    except PoeConfigError as exc:
+        raise GatewayError(str(exc)) from None
 
 
 def _now():
@@ -147,36 +173,66 @@ def _reading(view, number, port):
                       "power_watts": port.poe_watts, "error": None}
 
 
+@dataclass(frozen=True)
+class _Kept:
+    writes: int  # how many writes to the switch had ended when the reading began
+    ended: float  # time.monotonic()
+    view: SwitchView
+
+
 class Readings:
     """The switches' readings, shared by all callers. One per process.
 
     Each switch is read on its own. A caller that comes during a reading gets that reading, and waits for it at most
     WAIT. Once a caller has waited that long in vain, nobody waits for the same reading again: until it ends, its
-    switch is an error at once, so a switch that hangs does not hold every caller, each with a thread, for WAIT."""
+    switch is an error at once, so a switch that hangs does not hold every caller, each with a thread, for WAIT.
+
+    Readings and writes do not wait for each other. A caller that comes after a write gets a reading that began after
+    it: when an older one is under way, the caller waits for its end and then for the next. One that came before the
+    write gets the older reading, whose time is from before the write."""
 
     def __init__(self):
         self._shared = Shared(MOST_SWITCHES)
-        self._kept = {}  # {switch: (when it ended, SwitchView)}
+        self._kept = {}  # {switch: the _Kept of its last reading}
+        self._writes = defaultdict(int)  # {switch: how many writes to it have ended}
+        self._writes_lock = threading.Lock()
         self._overdue = {}  # {switch: the Future of the last reading that a caller waited WAIT for in vain}
+
+    def written(self, index):
+        """A write to the switch has ended, whether the switch confirmed it or not."""
+        with self._writes_lock:
+            self._writes[index] += 1
 
     def _read(self, index):
         # runs for one caller at a time for each switch
-        if index in self._kept and time.monotonic() - self._kept[index][0] < KEEP_READING:
-            return self._kept[index][1]
+        kept, writes = self._kept.get(index), self._writes[index]
+        if kept and kept.writes == writes and time.monotonic() - kept.ended < KEEP_READING:
+            return kept
         view = read_switch(index)
-        self._kept[index] = (time.monotonic(), view)
-        return view
+        self._kept[index] = _Kept(writes, time.monotonic(), view)
+        return self._kept[index]
 
     def all(self):
         """A reading of every access port of every switch. A switch that fails, or whose reading takes longer than WAIT,
         is an error on its own ports; BusyError when no switch's reading ended in time."""
-        asked_at = _now()
+        asked_at, deadline = _now(), time.monotonic() + WAIT
         specs = _specs()
-        futures = {spec.index: self._shared.start(spec.index, lambda index=spec.index: self._read(index))
-                   for spec in specs}
-        concurrent.futures.wait([future for index, future in futures.items() if self._overdue.get(index) is not future],
-                                timeout=WAIT)
-        ended = {future for future in futures.values() if future.done()}
+        writes = {spec.index: self._writes[spec.index] for spec in specs}
+        futures = {}
+
+        def outdated(index):
+            future = futures.get(index)
+            return future is None or (future.done() and not future.exception()
+                                      and future.result().writes < writes[index])
+
+        # Twice: the first reading may be one that was under way before a write. The second then begins now.
+        for _ in range(2):
+            futures |= {index: self._shared.start(index, lambda index=index: self._read(index))
+                        for index in filter(outdated, writes)}
+            concurrent.futures.wait([future for index, future in futures.items()
+                                     if self._overdue.get(index) is not future],
+                                    timeout=max(0, deadline - time.monotonic()))
+        ended = {future for index, future in futures.items() if future.done() and not outdated(index)}
         self._overdue.update((index, future) for index, future in futures.items() if future not in ended)
         if not ended:
             raise BusyError(f"the switches are being read, and that did not end within {WAIT} seconds")
@@ -191,7 +247,7 @@ class Readings:
                           "".join(traceback.format_tb(fault.__traceback__)))
                 error = f"the reading failed ({type(fault).__name__})"
             else:
-                view = future.result()
+                view = future.result().view
             if error:
                 readings += [_no_reading(spec.index, number, asked_at, error) for number in board_ports(spec)]
                 continue
